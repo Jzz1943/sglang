@@ -100,6 +100,7 @@ def _build_peak(pool_size: int, lock_prefixes: bool):
     prefill peak) or left evictable (decode steady state after skip_mamba)."""
     cache = _RatioCache(pool_size)
     component = object.__new__(MambaComponent)
+    component.state_from_prefill = False
     component.cache = cache
     # The TreeCore owns the tree member-var state the component reads through.
     component.tree_core = cache
@@ -256,6 +257,7 @@ class TestMambaRatioEnvGate(CustomTestCase):
                 freed.append(req)
 
         component = object.__new__(MambaComponent)
+        component.state_from_prefill = False
         component.host_only_checkpoint = host_only
         component.cache = SimpleNamespace(
             kv_storage=lambda: _Storage(),
