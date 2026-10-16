@@ -494,7 +494,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self._independent_windows = (
             sum(slot.family == TREE_WINDOW for slot in params.tree_slots) > 1
         )
-        self.is_eagle = params.is_eagle and TREE_STATE not in self._family_slot_ids
+        # KV-only PD trees also own shifted draft KV, so preserve bigram keys.
+        self.is_eagle = params.is_eagle and (
+            TREE_STATE not in self._family_slot_ids or params.mamba_state_from_prefill
+        )
         self.enable_hicache = False
         self.is_host_memory_buffer_only = False
         self.enable_storage = False
