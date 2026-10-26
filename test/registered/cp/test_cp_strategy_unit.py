@@ -45,6 +45,24 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
+def _cp_parallel_override(**fields):
+    # RuntimeContext now validates the complete TP/CP and MoE factorizations.
+    for name, default in (("attn_cp_size", 1), ("attn_cp_rank", 0)):
+        if name not in fields:
+            try:
+                fields[name] = getattr(get_parallel(), name)
+            except (RuntimeError, ValueError):
+                fields[name] = default
+    cp_size, cp_rank = fields["attn_cp_size"], fields["attn_cp_rank"]
+    return get_parallel().override(
+        tp_size=cp_size,
+        tp_rank=cp_rank,
+        moe_tp_size=cp_size,
+        moe_tp_rank=cp_rank,
+        **fields,
+    )
+
+
 class _ExtendMode:
     def is_context_parallel_extend(self):
         return True
@@ -172,7 +190,7 @@ class TestPrefillCPBCGReplay(CustomTestCase):
         for rank in range(4):
             with (
                 self.subTest(rank=rank),
-                get_parallel().override(attn_cp_rank=rank, attn_cp_size=4),
+                _cp_parallel_override(attn_cp_rank=rank, attn_cp_size=4),
             ):
                 # Uneven request boundaries must not round each request up
                 # independently: interleave shards their concatenation.
@@ -183,7 +201,7 @@ class TestPrefillCPBCGReplay(CustomTestCase):
                     512,
                 )
                 self.assertTrue(runner.can_run_graph(batch))
-        with get_parallel().override(attn_cp_rank=0, attn_cp_size=4):
+        with _cp_parallel_override(attn_cp_rank=0, attn_cp_size=4):
             batch.extend_prefix_lens_cpu = [0, 1, 0]
             self.assertTrue(runner.can_run_graph(batch))
 
@@ -207,7 +225,7 @@ class TestPrefillCPBCGReplay(CustomTestCase):
         ):
             selected_buckets = []
             for cp_rank in range(4):
-                with get_parallel().override(attn_cp_rank=cp_rank, attn_cp_size=4):
+                with _cp_parallel_override(attn_cp_rank=cp_rank, attn_cp_size=4):
                     selected_buckets.append(
                         runner.prefill_cp_bcg_input.select_replay_bucket_for_batch(
                             num_tokens=2048,
@@ -218,7 +236,7 @@ class TestPrefillCPBCGReplay(CustomTestCase):
                     )
 
             self.assertEqual(selected_buckets, [2304, 2304, 2304, 2304])
-            with get_parallel().override(attn_cp_rank=0, attn_cp_size=4):
+            with _cp_parallel_override(attn_cp_rank=0, attn_cp_size=4):
                 self.assertTrue(runner.can_run_graph(forward_batch))
 
     def test_bucket_search_preserves_two_x_padding_limit(self):
@@ -249,7 +267,7 @@ class TestPrefillCPBCGReplay(CustomTestCase):
         self._enable_zigzag()
 
         with (
-            get_parallel().override(attn_cp_rank=0, attn_cp_size=4),
+            _cp_parallel_override(attn_cp_rank=0, attn_cp_size=4),
             patch(
                 "sglang.srt.layers.cp.bcg.bcg.get_cp_padding_align_size",
                 return_value=8,
@@ -279,7 +297,7 @@ class TestPrefillCPBCGReplay(CustomTestCase):
         self._enable_zigzag()
 
         with (
-            get_parallel().override(attn_cp_rank=0, attn_cp_size=4),
+            _cp_parallel_override(attn_cp_rank=0, attn_cp_size=4),
             patch(
                 "sglang.srt.layers.cp.bcg.bcg.get_cp_padding_align_size",
                 return_value=8,
@@ -304,7 +322,7 @@ class TestCPZigzagStrategy(CustomTestCase):
 
     def _metadata_for_rank(self, rank, *, cp_size, seq_lens, extend_seq_lens):
         strategy = ZigzagCPStrategy(cp_size=cp_size)
-        with get_parallel().override(attn_cp_rank=rank):
+        with _cp_parallel_override(attn_cp_rank=rank, attn_cp_size=cp_size):
             return strategy.build_metadata(
                 num_tokens=sum(extend_seq_lens),
                 seqs_len=seq_lens,
@@ -554,9 +572,7 @@ class TestCPZigzagStrategy(CustomTestCase):
             fb = self._forward_batch(metas[rank], extend_seq_lens)
 
             with (
-                get_parallel().override(
-                    attn_cp_group=_FakeCPGroup(padded_rank_tensors)
-                ),
+                _cp_parallel_override(attn_cp_group=_FakeCPGroup(padded_rank_tensors)),
                 patch(
                     "sglang.srt.distributed.device_communicators.pynccl_allocator.use_symmetric_memory",
                     return_value=torch.no_grad(),
@@ -587,9 +603,7 @@ class TestCPZigzagStrategy(CustomTestCase):
             fb = self._forward_batch(metas[rank], extend_seq_lens)
 
             with (
-                get_parallel().override(
-                    attn_cp_group=_FakeCPGroup(padded_rank_tensors)
-                ),
+                _cp_parallel_override(attn_cp_group=_FakeCPGroup(padded_rank_tensors)),
                 patch(
                     "sglang.srt.distributed.device_communicators.pynccl_allocator.use_symmetric_memory",
                     return_value=torch.no_grad(),
@@ -609,7 +623,7 @@ class TestCPZigzagStrategy(CustomTestCase):
             max_rank_len=[7, 7],
         )
 
-        with get_parallel().override(attn_cp_size=cp_size):
+        with _cp_parallel_override(attn_cp_size=cp_size):
             align_size = get_cp_padding_align_size()
             pad_logical_token_to_physical(metadata)
 
@@ -823,7 +837,7 @@ class TestCPZigzagStrategy(CustomTestCase):
             seq_lens=[12],
             extend_seq_lens=[12],
         )
-        with get_parallel().override(attn_cp_size=cp_size):
+        with _cp_parallel_override(attn_cp_size=cp_size):
             pad_logical_token_to_physical(metadata)
         fb = SimpleNamespace(attn_cp_metadata=metadata)
         q = torch.arange(8 * 2).view(8, 2)
@@ -893,7 +907,7 @@ class TestCPInterleaveStrategy(CustomTestCase):
 
     def _metadata_for_rank(self, rank, *, cp_size, seq_lens, extend_seq_lens):
         strategy = InterleaveCPStrategy(cp_size=cp_size)
-        with get_parallel().override(attn_cp_rank=rank, attn_cp_size=cp_size):
+        with _cp_parallel_override(attn_cp_rank=rank, attn_cp_size=cp_size):
             return strategy.build_metadata(
                 num_tokens=sum(extend_seq_lens),
                 seqs_len=seq_lens,
@@ -922,7 +936,7 @@ class TestCPInterleaveStrategy(CustomTestCase):
                 metas.append(metadata)
                 fb = self._forward_batch(metadata, extend_seq_lens)
                 strategy = InterleaveCPStrategy(cp_size=cp_size)
-                with get_parallel().override(attn_cp_rank=rank, attn_cp_size=cp_size):
+                with _cp_parallel_override(attn_cp_rank=rank, attn_cp_size=cp_size):
                     per_rank.append(strategy.shard_hidden_states(x, fb))
         return metas, per_rank
 
@@ -963,7 +977,7 @@ class TestCPInterleaveStrategy(CustomTestCase):
             patchers[1],
             patchers[2],
             patchers[3],
-            get_parallel().override(attn_cp_group=object()),
+            _cp_parallel_override(attn_cp_group=object()),
         ):
             yield
 
@@ -998,7 +1012,7 @@ class TestCPInterleaveStrategy(CustomTestCase):
         )
 
         with (
-            get_parallel().override(
+            _cp_parallel_override(
                 attn_cp_rank=2, attn_cp_size=4, enable_cp_tp_group_sharing=False
             ),
             patch(
@@ -1037,7 +1051,7 @@ class TestCPInterleaveStrategy(CustomTestCase):
             expected_positions = positions[rank::cp_size]
 
             with (
-                get_parallel().override(
+                _cp_parallel_override(
                     attn_cp_rank=rank,
                     attn_cp_size=cp_size,
                 ),
@@ -1077,7 +1091,7 @@ class TestCPInterleaveStrategy(CustomTestCase):
             ):
                 pad_logical_token_to_physical(metadata)
             fb = self._forward_batch(metadata, [total_tokens])
-            with get_parallel().override(attn_cp_rank=rank, attn_cp_size=cp_size):
+            with _cp_parallel_override(attn_cp_rank=rank, attn_cp_size=cp_size):
                 local_x = InterleaveCPStrategy(cp_size=cp_size).shard_hidden_states(
                     x, fb
                 )
@@ -1092,7 +1106,7 @@ class TestCPInterleaveStrategy(CustomTestCase):
         for rank in range(cp_size):
             fb = self._forward_batch(metas[rank], [total_tokens])
             with (
-                get_parallel().override(
+                _cp_parallel_override(
                     attn_cp_rank=rank,
                     attn_cp_size=cp_size,
                 ),
@@ -1128,7 +1142,7 @@ class TestCPInterleaveStrategy(CustomTestCase):
         for rank in range(cp_size):
             fb = self._forward_batch(metas[rank], extend_seq_lens)
             with (
-                get_parallel().override(
+                _cp_parallel_override(
                     attn_cp_rank=rank,
                     attn_cp_size=cp_size,
                 ),
@@ -1155,7 +1169,7 @@ class TestCPInterleaveStrategy(CustomTestCase):
         for rank in range(cp_size):
             fb = self._forward_batch(metas[rank], extend_seq_lens)
             with (
-                get_parallel().override(
+                _cp_parallel_override(
                     attn_cp_rank=rank,
                     attn_cp_size=cp_size,
                 ),
