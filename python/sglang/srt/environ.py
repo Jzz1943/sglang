@@ -1838,6 +1838,8 @@ class Envs:
     # Sequences a captured GDN extend bucket accepts (at most the request pool); a
     # larger prefill batch runs the step eagerly. Bounds the padded grids and scratch.
     SGLANG_GDN_PREFILL_GRAPH_MAX_SEQS = EnvInt(128)
+    # Opt-in BF16 strided Q/K normalization and V packing for Triton KDA prefill.
+    SGLANG_KDA_FUSED_QKV_PACK = EnvBool(False)
 
     # ===================================================================
     # Tokenizer, request state, embeddings, and reasoning controls
