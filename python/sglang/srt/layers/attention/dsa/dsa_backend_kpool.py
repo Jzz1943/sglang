@@ -40,15 +40,11 @@ class DeepseekSparseAttnBackendKPoolMixin:
         dsa_impl: _DSA_IMPL_T,
         phase: str,
     ) -> None:
-        # q8 prefill consumes the tail columns as ragged ids, like the history
-        # picks. Only over a bf16 or raw NoPE fp8 pool: gathering packed fp8
-        # rows through KPool tail columns is untested, so that combination keeps
-        # the guard.
-        if (
-            dsa_impl == "flashmla_sparse_q8"
-            and phase == "prefill"
-            and not self.dsa_kv_cache_store_fp8
-        ):
+        # Q8 prefill consumes ragged tail ids; decode consumes physical ids.
+        # Prefill accepts bf16 or raw NoPE fp8; decode validates raw fp8 at
+        # startup. Packed FP8 rows with KPool tail columns remain unsupported
+        # by Q8KV8, so that combination keeps the guard.
+        if dsa_impl == "flashmla_sparse_q8" and not self.dsa_kv_cache_store_fp8:
             return
         if (
             topk_indices is None
@@ -58,7 +54,7 @@ class DeepseekSparseAttnBackendKPoolMixin:
             return
         raise NotImplementedError(
             "index_kpool > 1 appends tail tokens to topk_indices and is "
-            f"currently only supported by the FA3/TileLang/TRTLLM DSA {phase} "
+            f"currently supported by FA3/TileLang/TRTLLM or raw-pool Q8KV8 DSA {phase} "
             "backend."
         )
 

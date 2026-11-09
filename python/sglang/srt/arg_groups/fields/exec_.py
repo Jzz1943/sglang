@@ -367,7 +367,10 @@ class ExecKernel(msgspec.Struct):
     dsa_decode_backend: A[
         Optional[str],
         Arg(
-            help="DSA (DeepSeek Sparse Attention) decode backend. If not specified, auto-detects based on hardware and kv_cache_dtype.",
+            help="DSA (DeepSeek Sparse Attention) decode backend. If not specified, "
+            "auto-detects based on hardware and kv_cache_dtype. Explicit "
+            "flashmla_sparse_q8 enables SM90 Q8KV8 decode/verify with raw "
+            "512-dim NoPE FP8 KV and tilelang or Q8KV8 prefill.",
             choices=[
                 "flashmla_sparse",
                 "flashmla_sparse_q8",

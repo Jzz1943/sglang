@@ -256,14 +256,19 @@ def is_q8_raw_fp8_nope_layout(
     kv_lora_rank: Optional[int],
     qk_rope_head_dim: Optional[int],
 ) -> bool:
-    """Whether Q8 prefill and TileLang decode can share raw 512-byte FP8 rows.
+    """Whether the attention consumers share raw 512-byte NoPE FP8 rows.
 
     This checks consumers and geometry, not the model name. Callers validate
     dtype, device and incompatible serving options separately.
     """
     return (
-        prefill_backend == "flashmla_sparse_q8"
-        and decode_backend == "tilelang"
+        (
+            (prefill_backend == "flashmla_sparse_q8" and decode_backend == "tilelang")
+            or (
+                prefill_backend in ("tilelang", "flashmla_sparse_q8")
+                and decode_backend == "flashmla_sparse_q8"
+            )
+        )
         and kv_lora_rank == 512
         and qk_rope_head_dim == 0
     )

@@ -246,7 +246,7 @@ def test_pad_topk_width_does_not_share_a_buffer_across_different_real_widths():
     )
 
 
-def test_kpool_tail_guard_admits_q8_for_prefill_only():
+def test_kpool_tail_guard_admits_raw_q8_for_prefill_and_decode():
     backend = SimpleNamespace(
         dsa_index_kpool=4, device_sm_major=9, dsa_kv_cache_store_fp8=False
     )
@@ -260,10 +260,7 @@ def test_kpool_tail_guard_admits_q8_for_prefill_only():
         mixin._resolve_kpool_tail_backend(backend, indices, "flashmla_sparse") == "fa3"
     )
     mixin._check_kpool_tail_backend(backend, indices, "flashmla_sparse_q8", "prefill")
-    with pytest.raises(NotImplementedError):
-        mixin._check_kpool_tail_backend(
-            backend, indices, "flashmla_sparse_q8", "decode"
-        )
+    mixin._check_kpool_tail_backend(backend, indices, "flashmla_sparse_q8", "decode")
     with pytest.raises(NotImplementedError):
         mixin._check_kpool_tail_backend(backend, indices, "flashmla_kv", "prefill")
 

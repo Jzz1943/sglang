@@ -454,9 +454,11 @@ def _validate_flashmla_sparse_q8_backend(
     kv_lora_rank: Optional[int] = None,
     hisparse_enabled: bool = False,
     mixed_chunk_enabled: bool = False,
+    attn_dcp_size: int = 1,
+    num_q_heads: Optional[int] = None,
 ) -> None:
-    # flashmla_sparse_q8 casts q and KV to fp8 per call, so the KV cache may be
-    # bfloat16 or fp8_e4m3.
+    # Q8 prefill prepares Q/KV per call and accepts BF16 or FP8 caches.
+    # Q8 decode instead reads a raw FP8 pool directly; validate it separately.
     if prefill_impl == "flashmla_sparse_q8":
         if kv_cache_dtype not in (torch.bfloat16, torch.float8_e4m3fn):
             raise ValueError(
@@ -471,7 +473,8 @@ def _validate_flashmla_sparse_q8_backend(
                 "fp8_e4m3 KV cache for NoPE MLA models (qk_rope_head_dim=0) yet; use "
                 "--kv-cache-dtype bfloat16."
             )
-        # Only the 512-dim NoPE layout can share raw FP8 rows with TileLang.
+        # Only the 512-dim NoPE layout supports raw FP8 rows shared by
+        # TileLang and Q8KV8 attention consumers.
         # Other unpacked layouts must not enter the prefix gather.
         if (
             kv_cache_dtype == torch.float8_e4m3fn
@@ -486,7 +489,7 @@ def _validate_flashmla_sparse_q8_backend(
             raise ValueError(
                 "--dsa-prefill-backend flashmla_sparse_q8 requires either a "
                 "bfloat16 KV cache, a packed fp8_e4m3 pool, or raw 512-dim NoPE "
-                "fp8 KV with TileLang decode; got an unsupported unpacked pool. "
+                "fp8 KV with TileLang or Q8KV8 decode; got an unsupported unpacked pool. "
                 "Use --kv-cache-dtype bfloat16."
             )
         if device_sm_major != 9:
@@ -513,12 +516,31 @@ def _validate_flashmla_sparse_q8_backend(
                 "not carry the HiSparse page translation."
             )
     if decode_impl == "flashmla_sparse_q8":
-        raise ValueError(
-            "--dsa-decode-backend flashmla_sparse_q8 is not supported: "
-            "flashmla_sparse_q8 is a prefill-only backend. Pair it with a decode "
-            "backend that reads the KV cache dtype (flashmla_kv for fp8_e4m3; "
-            "tilelang or fa3 for bfloat16)."
-        )
+        if (
+            _is_hip
+            or device_sm_major != 9
+            or kv_cache_dtype != torch.float8_e4m3fn
+            or kv_cache_store_fp8
+            or not is_q8_raw_fp8_nope_layout(
+                prefill_backend=prefill_impl,
+                decode_backend=decode_impl,
+                kv_lora_rank=kv_lora_rank,
+                qk_rope_head_dim=qk_rope_head_dim,
+            )
+        ):
+            raise ValueError(
+                "flashmla_sparse_q8 decode requires SM90, raw 512-dim NoPE "
+                "fp8_e4m3 KV, and tilelang or flashmla_sparse_q8 prefill."
+            )
+        if hisparse_enabled or mixed_chunk_enabled or attn_dcp_size != 1:
+            raise ValueError(
+                "flashmla_sparse_q8 decode does not support HiSparse, mixed "
+                "chunks, or attention DCP."
+            )
+        if num_q_heads is not None and (
+            num_q_heads < 1 or num_q_heads > 128 or num_q_heads & (num_q_heads - 1)
+        ):
+            raise ValueError("Q8KV8 decode requires power-of-two query heads up to 128")
 
 
 class DeepseekSparseAttnBackend(
@@ -635,10 +657,13 @@ class DeepseekSparseAttnBackend(
             not _is_hip
             and self.token_to_kv_pool.dtype == torch.float8_e4m3fn
             and not self.dsa_kv_cache_store_fp8
-            and "tilelang" in (self.dsa_prefill_impl, self.dsa_decode_impl)
+            and any(
+                impl in ("tilelang", "flashmla_sparse_q8")
+                for impl in (self.dsa_prefill_impl, self.dsa_decode_impl)
+            )
         ):
-            # The one-shot FP8 dequantizers require scaled KV rows; TileLang
-            # consumes raw FP8 KV without per-block scales.
+            # The one-shot FP8 dequantizers require scaled KV rows; these
+            # TileLang/Q8KV8 consumers read raw FP8 without per-block scales.
             self.supports_mha_one_shot = False
         # Opt-in exact fast path for the Triton sparse-MLA prefill kernel.
         self.dsa_triton_union: int = _resolve_dsa_triton_union(
@@ -762,7 +787,11 @@ class DeepseekSparseAttnBackend(
             kv_lora_rank=self.kv_lora_rank,
             hisparse_enabled=self.hisparse_coordinator is not None,
             mixed_chunk_enabled=get_schedule().enable_mixed_chunk,
+            attn_dcp_size=self.attn_dcp_size,
+            num_q_heads=self.num_q_heads,
         )
+
+        self._q8kv8_decode = None
 
         if self.dsa_prefill_impl == "triton_sparse_mla":
             _validate_triton_sparse_mla_backend(
@@ -2411,9 +2440,10 @@ class DeepseekSparseAttnBackend(
         topk_transform_method = self.get_topk_transform_method(
             forward_batch.forward_mode
         )
-        # q8 is only wired on the RAGGED route; PAGED would run the bf16 kernel.
+        # Q8 prefill gathers ragged KV; decode/verify reads physical slots.
         if (
             dsa_impl == "flashmla_sparse_q8"
+            and phase == "prefill"
             and topk_indices is not None
             and topk_transform_method != TopkTransformMethod.RAGGED
         ):
@@ -2479,7 +2509,11 @@ class DeepseekSparseAttnBackend(
                     page_table_1
                 ).to(torch.int32)
 
-        if dsa_impl == "tilelang":
+        if dsa_impl == "flashmla_sparse_q8" and phase == "decode":
+            return self._forward_q8kv8_decode(
+                q_nope, q_rope, kv_cache, page_table_1, layer.scaling
+            )
+        elif dsa_impl == "tilelang":
             if q_rope is not None:
                 # Cat-skip, as in forward_decode: q_rope=None means the caller
                 # already handed us the concatenated form and q_all is a
@@ -2795,7 +2829,11 @@ class DeepseekSparseAttnBackend(
                 page_size=1,
             )
 
-        if dsa_impl == "flashmla_sparse":
+        if dsa_impl == "flashmla_sparse_q8":
+            return self._forward_q8kv8_decode(
+                q_nope, q_rope, kv_cache, page_table_1, layer.scaling
+            )
+        elif dsa_impl == "flashmla_sparse":
             if q_rope is not None:
                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
             return self._forward_flashmla_sparse(
@@ -3628,6 +3666,23 @@ class DeepseekSparseAttnBackend(
             softmax_scale=layer.scaling,
             causal=causal,
         )
+
+    def _forward_q8kv8_decode(
+        self,
+        q_nope: torch.Tensor,
+        q_rope: Optional[torch.Tensor],
+        kv_cache: torch.Tensor,
+        page_table_1: torch.Tensor,
+        sm_scale: float,
+    ) -> torch.Tensor:
+        from sglang.kernels.ops.attention.dsa.sparse_mla_q8kv8_decode_sm90 import (
+            SparseMLAQ8KV8Decode,
+        )
+
+        if self._q8kv8_decode is None:
+            self._q8kv8_decode = SparseMLAQ8KV8Decode()
+        assert q_rope is None or q_rope.numel() == 0
+        return self._q8kv8_decode(q_nope, kv_cache, page_table_1, sm_scale)
 
     def _forward_tilelang(
         self,
