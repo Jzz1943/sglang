@@ -393,7 +393,12 @@ def sparse_mla_q8kv8_prefill_fwd(
             )
         if not topk_length.is_contiguous():
             raise ValueError("topk_length must be contiguous")
-        if torch.any(topk_length < 0).item() or torch.any(topk_length > topk).item():
+        # Validate values in eager mode. Captured callers must guarantee the
+        # range for every replay; the DSA backscan constructs [1, topk].
+        # Device-to-host scalar reads cannot run during CUDA graph capture.
+        if not torch.cuda.is_current_stream_capturing() and (
+            torch.any(topk_length < 0).item() or torch.any(topk_length > topk).item()
+        ):
             raise ValueError(
                 f"topk_length values must satisfy 0 <= topk_length <= topk ({topk})"
             )
