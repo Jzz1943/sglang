@@ -9,6 +9,11 @@ from sglang.srt.runtime_context import get_parallel
 def kda_cp_async_tp_enabled() -> bool:
     if not envs.SGLANG_CP_KDA_ASYNC_TP.get():
         return False
+    return kda_cp_tp_enabled()
+
+
+def kda_cp_tp_enabled() -> bool:
+    """Whether KDA can collect equal interleave shards within the TP group."""
     parallel = get_parallel()
     return (
         parallel.enable_prefill_cp

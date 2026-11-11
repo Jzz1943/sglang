@@ -36,6 +36,7 @@ from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.conv import Conv2dLayer
 from sglang.srt.layers.cp.async_projection import (
     kda_cp_async_tp_enabled,
+    kda_cp_tp_enabled,
     try_kda_cp_async_projection,
 )
 from sglang.srt.layers.cp.moe_fp8_transport import (
@@ -329,12 +330,21 @@ class _KdaFp8LinearMethod(Fp8LinearMethod):
     def _apply_dynamic_per_token(
         self, layer: nn.Module, x: torch.Tensor
     ) -> torch.Tensor:
-        # The kernels apply_fp8_linear picks here, minus its per-call branching,
-        # whose host time eager prefill pays on every projection.
-        weight, weight_scale = layer.weight, layer.weight_scale
         x_2d = x.view(-1, x.shape[-1])
-        num_tokens = x_2d.shape[0]
         x_q, x_scale = sglang_per_token_quant_fp8(x_2d)
+        out = self._apply_quantized(layer, x_q, x_scale, x.dtype)
+        return out.view(*x.shape[:-1], layer.weight.shape[1])
+
+    def _apply_quantized(
+        self,
+        layer: nn.Module,
+        x_q: torch.Tensor,
+        x_scale: torch.Tensor,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        # Share the original GEMM dispatch with the CP pre-quantized path.
+        weight, weight_scale = layer.weight, layer.weight_scale
+        num_tokens = x_q.shape[0]
         tile = get_w8a8_channelwise_fp8_config(
             N=weight.shape[1], K=weight.shape[0], M=num_tokens
         )
@@ -344,7 +354,7 @@ class _KdaFp8LinearMethod(Fp8LinearMethod):
                 weight,
                 x_scale,
                 weight_scale,
-                x.dtype,
+                out_dtype,
                 None,
                 block_size_m=tile["BLOCK_SIZE_M"],
                 block_size_n=tile["BLOCK_SIZE_N"],
@@ -362,11 +372,60 @@ class _KdaFp8LinearMethod(Fp8LinearMethod):
 
             # fp8_scaled_mm selects this kernel below 8192 rows unless a backend is forced.
             out = sgl_kernel.fp8_scaled_mm(
-                x_q, weight, x_scale, weight_scale, x.dtype, None
+                x_q, weight, x_scale, weight_scale, out_dtype, None
             )
         else:
-            out = fp8_scaled_mm(x_q, weight, x_scale, weight_scale, out_dtype=x.dtype)
-        return out.view(*x.shape[:-1], weight.shape[1])
+            out = fp8_scaled_mm(x_q, weight, x_scale, weight_scale, out_dtype=out_dtype)
+        return out
+
+
+def _kda_cp_gathers_input() -> bool:
+    return kda_cp_async_tp_enabled() or (
+        _KDA_FP8_INPUT_MODULES.issubset(envs.SGLANG_OPT_GLM53_KDA_PTPC_MODULES.get())
+        and kda_cp_tp_enabled()
+    )
+
+
+def _try_kda_cp_fp8_projection(
+    hidden_states: torch.Tensor, linear: nn.Module, forward_batch: ForwardBatch
+) -> Optional[torch.Tensor]:
+    """Quantize local CP shards before gathering, retaining the original GEMM.
+
+    Return None before any collective for indexed tails or unsupported methods.
+    Eligibility depends only on uniform configuration and physical shard shapes.
+    """
+    from sglang.srt.layers.cp.interleave import is_interleave_extend
+
+    if not is_interleave_extend(forward_batch):
+        return None
+    method = linear.quant_method
+    cp_size = get_parallel().attn_cp_size
+    metadata = forward_batch.attn_cp_metadata
+    if (
+        cp_size <= 1
+        or metadata.gather_index is not None
+        or not isinstance(method, _KdaFp8LinearMethod)
+        or not method._dynamic_per_token
+        or not method._in_tree_platform
+        or getattr(linear, "bias", None) is not None
+        or not hidden_states.is_cuda
+        or hidden_states.dtype != torch.bfloat16
+        or hidden_states.ndim != 2
+        or not hidden_states.is_contiguous()
+    ):
+        return None
+    num_tokens = (
+        metadata.graph_num_tokens
+        if metadata.graph_num_tokens is not None
+        else metadata.total_seq_lens
+    )
+    if num_tokens == 0:
+        return None
+    from sglang.srt.layers.cp.kda_fp8_transport import cp_kda_fp8_all_gather
+
+    x_q, x_scale = cp_kda_fp8_all_gather(hidden_states, cp_size, num_tokens)
+    out = method._apply_quantized(linear, x_q, x_scale, hidden_states.dtype)
+    return out[..., : linear.output_size_per_partition]
 
 
 @torch.compile
@@ -900,21 +959,25 @@ class Glm5NextLinearAttention(nn.Module):
 
         gathered_rows = hidden_states.shape[0]
         projected_states = None
-        if kda_cp_async_tp_enabled() and is_interleave_extend(forward_batch):
+        if is_interleave_extend(forward_batch) and _kda_cp_gathers_input():
             gathered_rows *= get_parallel().attn_cp_size
             if self.do_fuse_qkvbfg:
-                projected_states = try_kda_cp_async_projection(
-                    hidden_states, self.fused_qkvbfg_a_proj
+                projected_states = _try_kda_cp_fp8_projection(
+                    hidden_states, self.fused_qkvbfg_a_proj, forward_batch
                 )
+                if projected_states is None:
+                    projected_states = try_kda_cp_async_projection(
+                        hidden_states, self.fused_qkvbfg_a_proj
+                    )
+                    if projected_states is not None:
+                        projected_states = cp_interleave_to_sequence_order(
+                            projected_states, forward_batch
+                        )
             if projected_states is None:
                 hidden_states = attn_cp_interleave_gather(hidden_states)
         if projected_states is None:
             hidden_states = cp_interleave_to_sequence_order(
                 hidden_states, forward_batch
-            )
-        else:
-            projected_states = cp_interleave_to_sequence_order(
-                projected_states, forward_batch
             )
 
         if self.do_fuse_qkvbfg:
@@ -1111,7 +1174,7 @@ class Glm5NextDecoderLayer(nn.Module):
                 and linear_attn_parallel_group() == "tp"
                 else SumGroup.ATTN_TP,
                 gathers_attn_cp_input=(
-                    config.is_kda_layer(layer_id) and kda_cp_async_tp_enabled()
+                    config.is_kda_layer(layer_id) and _kda_cp_gathers_input()
                 ),
             ),
             declare_ffn(
