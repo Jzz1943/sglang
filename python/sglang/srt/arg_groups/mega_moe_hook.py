@@ -81,7 +81,16 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
         return
     model_config = model_config_of(server_args)
     model_arch = model_config.hf_config.architectures[0]
-    if mega_moe_needs_token_budget(
+    # CP-sharded PD prefill must stay on MegaMoE: its fallback uses a
+    # different MoE row layout. Bound every local chunk before allocating
+    # the symmetric buffers rather than falling back on oversized batches.
+    cp_pd_prefill = (
+        model_arch == "Glm5NextForConditionalGeneration"
+        and cfg.disaggregation_mode == "prefill"
+        and cfg.enable_prefill_cp
+        and cfg.attn_cp_size > 1
+    )
+    if cp_pd_prefill or mega_moe_needs_token_budget(
         model_arch, model_config.hf_quant_config, cfg.quantization
     ):
         validate_mega_moe_token_budget(server_args, model_arch)

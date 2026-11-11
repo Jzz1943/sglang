@@ -8,7 +8,11 @@ from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecutio
 from sglang.srt.distributed import parallel_state
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.mem_cache.draft_kv_budget import resolve_dflash_draft_cell_size
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import (
+    draft_attn_tp_size,
+    get_parallel,
+    linear_attn_tp_size,
+)
 from sglang.srt.speculative.draft_parallel import (
     legacy_draft_parallel_spec,
     model_draft_parallel_spec,
@@ -86,26 +90,36 @@ class TestDraftTpContext(CustomTestCase):
                 self.assertEqual(get_parallel().attn_cp_size, 1)
 
     def test_cp_draft_width_matches_target_side_geometry_and_restores_on_error(self):
-        with get_parallel().override(
-            tp_group=self.whole_tp,
-            attn_tp_group=_group(world_size=1, rank=0),
-            attn_tp_size=1,
-            attn_cp_size=4,
-            attn_dp_size=1,
-            attn_dp_enabled=False,
-        ):
-            layout = self._resolve(collapse_cp=True)
-            draft_width = layout.attn_tp_size
-            self.assertEqual(draft_width, 4)
-            with self.assertRaisesRegex(RuntimeError, "draft failed"):
-                with draft_tp_context(layout):
-                    self.assertIs(get_parallel().attn_tp_group, self.whole_tp)
-                    self.assertEqual(get_parallel().attn_tp_size, draft_width)
-                    self.assertEqual(get_parallel().attn_cp_size, 1)
-                    raise RuntimeError("draft failed")
-            self.assertEqual(get_parallel().attn_tp_size, 1)
-            self.assertEqual(get_parallel().attn_cp_size, 4)
-            self.assertFalse(parallel_state._TP_STATE_PATCHED)
+        for ep_size, share_cp_tp in ((1, False), (4, True)):
+            with (
+                self.subTest(ep_size=ep_size, share_cp_tp=share_cp_tp),
+                get_parallel().override(
+                    tp_group=self.whole_tp,
+                    attn_tp_group=_group(world_size=1, rank=0),
+                    attn_tp_size=1,
+                    attn_cp_size=4,
+                    attn_dp_size=1,
+                    attn_dp_enabled=False,
+                    enable_cp_tp_group_sharing=share_cp_tp,
+                    moe_ep_size=ep_size,
+                    moe_tp_size=4 // ep_size,
+                ),
+            ):
+                self.assertEqual(draft_attn_tp_size(), 4)
+                if share_cp_tp:
+                    self.assertEqual(linear_attn_tp_size(), 4)
+                layout = self._resolve(collapse_cp=True)
+                draft_width = layout.attn_tp_size
+                self.assertEqual(draft_width, 4)
+                with self.assertRaisesRegex(RuntimeError, "draft failed"):
+                    with draft_tp_context(layout):
+                        self.assertIs(get_parallel().attn_tp_group, self.whole_tp)
+                        self.assertEqual(get_parallel().attn_tp_size, draft_width)
+                        self.assertEqual(get_parallel().attn_cp_size, 1)
+                        raise RuntimeError("draft failed")
+                self.assertEqual(get_parallel().attn_tp_size, 1)
+                self.assertEqual(get_parallel().attn_cp_size, 4)
+                self.assertFalse(parallel_state._TP_STATE_PATCHED)
 
     def test_target_kv_budget_matches_draft_execution_geometry(self):
         model = SimpleNamespace(

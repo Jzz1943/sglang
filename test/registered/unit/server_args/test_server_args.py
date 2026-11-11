@@ -721,6 +721,47 @@ class TestPrepareServerArgs(CustomTestCase):
                 ):
                     validate_mega_moe_token_budget(args, "Qwen3MoeForCausalLM")
 
+    @override_platform(is_hip=False)
+    def test_glm_cp_pd_megamoe_validates_local_prefill_budget(self):
+        from sglang.srt.arg_groups.mega_moe_hook import (
+            validate_mega_moe_token_budget_for_model,
+        )
+
+        model = SimpleNamespace(
+            hf_config=SimpleNamespace(
+                architectures=["Glm5NextForConditionalGeneration"]
+            ),
+            hf_quant_config={},
+        )
+        for chunk, capacity, error in (
+            (32768, 8192, None),
+            (32768, 8191, "required_per_rank=8192"),
+            (32769, 8192, "required_per_rank=8193"),
+            (-1, 8192, "positive value"),
+        ):
+            args = ServerArgs(
+                model_path="dummy",
+                moe_a2a_backend="megamoe",
+                disaggregation_mode="prefill",
+                enable_prefill_cp=True,
+                attn_cp_size=4,
+                tp_size=4,
+                ep_size=4,
+                chunked_prefill_size=chunk,
+            )
+            args._model_config = model
+            with (
+                self.subTest(chunk=chunk, capacity=capacity),
+                envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(
+                    capacity
+                ),
+            ):
+                if error is None:
+                    validate_mega_moe_token_budget_for_model(args)
+                else:
+                    with self.assertRaisesRegex(ValueError, error):
+                        validate_mega_moe_token_budget_for_model(args)
+
     def test_megamoe_token_budget_gate_by_arch_and_nvfp4(self):
         from sglang.srt.arg_groups.mega_moe_hook import mega_moe_needs_token_budget
 
@@ -2205,7 +2246,7 @@ class TestContextParallelServerArgs(CustomTestCase):
         self.assertTrue(is_interleave())
 
     def test_glm_cp_dflash_nixl_keeps_topology_restrictions(self):
-        """Allow NIXL prefill without relaxing the PD topology or algorithm gates."""
+        """NIXL MegaMoE may shard experts without changing attention CP/TP."""
         model = SimpleNamespace(
             hf_config=SimpleNamespace(
                 architectures=["Glm5NextForConditionalGeneration"]
@@ -2217,6 +2258,25 @@ class TestContextParallelServerArgs(CustomTestCase):
             ({"disaggregation_mode": "decode"}, "disaggregation-mode decode"),
             ({"speculative_algorithm": "EAGLE"}, "speculative-algorithm != DFLASH"),
             ({"ep_size": 4}, "ep-size > 1"),
+            ({"ep_size": 4, "moe_a2a_backend": "megamoe"}, None),
+            (
+                {
+                    "tp_size": 2,
+                    "attn_cp_size": 2,
+                    "ep_size": 2,
+                    "moe_a2a_backend": "megamoe",
+                },
+                None,
+            ),
+            ({"ep_size": 2, "moe_a2a_backend": "megamoe"}, "ep-size > 1"),
+            (
+                {
+                    "ep_size": 4,
+                    "moe_a2a_backend": "megamoe",
+                    "disaggregation_transfer_backend": "mooncake",
+                },
+                "ep-size > 1",
+            ),
         ):
             with self.subTest(overrides=overrides):
                 config = dict(

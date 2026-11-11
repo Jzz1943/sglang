@@ -97,6 +97,36 @@ class TestAppendStages(CustomTestCase):
             frozenset(),
         )
 
+    def test_cp_a2a_moe_keeps_local_rows_without_an_extra_sum(self):
+        parallel = fixture.parallel_of(
+            attn_dp=1,
+            attn_tp=1,
+            attn_cp=4,
+            enable_prefill_cp=True,
+            enable_cp_tp_group_sharing=True,
+            moe_ep_size=4,
+            moe_tp_size=1,
+        )
+        with fixture.planning(parallel, dsa_cp=True, a2a=True), layer_stack():
+            _, ffn = append_stages(
+                (declare_attn(tp_group=SumGroup.TP), fixture.Norm()),
+                (declare_ffn(sparse=True), fixture.Norm()),
+            )
+        mhc_ffn = fixture.build_mhc(
+            fixture.layer_case(1, 3, sparse=True),
+            parallel,
+            dsa_cp=True,
+            a2a=True,
+        ).ffn
+        for stage in (ffn, mhc_ffn):
+            with self.subTest(mhc=stage is mhc_ffn):
+                cp = stage.plan.paths.get(BatchVariant.CONTEXT_PARALLEL)
+                self.assertIn(TokenAxis.ATTN_CP, cp.entry.input_rows.sharded)
+                self.assertIn(TokenAxis.ATTN_CP, cp.output.layout.sharded)
+                self.assertIsNone(cp.output.group)
+                self.assertFalse(cp.output.may_reduce_scatter)
+                self.assertIs(cp.output_move, fixture.keep_output)
+
     def test_attention_can_own_cp_input_gather_only_on_cp_extends(self):
         parallel = fixture.parallel_of(
             attn_dp=1, attn_tp=1, attn_cp=2, enable_prefill_cp=True

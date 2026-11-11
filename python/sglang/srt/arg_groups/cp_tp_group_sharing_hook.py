@@ -89,7 +89,15 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
                 != "DFLASH",
                 "pp-size > 1": cfg.pp_size > 1,
                 "dp-size > 1": cfg.dp_size > 1,
-                "ep-size > 1": view.ep_size > 1,
+                # MegaMoE consumes and returns local CP rows. NIXL keeps
+                # the target/draft attention and recurrent-state TP layouts;
+                # changing MoE expert ownership does not change those layouts.
+                "ep-size > 1": view.ep_size > 1
+                and not (
+                    cfg.disaggregation_transfer_backend == "nixl"
+                    and view.moe_a2a_backend == "megamoe"
+                    and view.ep_size == cfg.tp_size
+                ),
             }
     for flag, enabled in unsupported.items():
         if enabled:
