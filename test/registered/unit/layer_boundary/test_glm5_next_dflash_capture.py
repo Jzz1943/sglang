@@ -9,11 +9,14 @@ contract is a silent shape/quality bug the crash-guard alone would miss.
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from torch import nn
 
 from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
+from sglang.srt.layers.moe import MoeA2ABackend
+from sglang.srt.models import glm5_next
 from sglang.srt.models.glm5_next import Glm5NextModel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -22,6 +25,32 @@ register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
 class TestGlm5NextDflashCapture(CustomTestCase):
+    def test_megamoe_aux_capture_uses_full_attention_tp_rows(self):
+        config = SimpleNamespace(
+            pad_token_id=0,
+            vocab_size=16,
+            first_k_dense_replace=0,
+            num_hidden_layers=0,
+        )
+        parallel = SimpleNamespace(
+            pp_group=SimpleNamespace(is_first_rank=False, is_last_rank=False)
+        )
+        for backend, gathers in (
+            (MoeA2ABackend.NONE, False),
+            (MoeA2ABackend.DEEPEP, True),
+            (MoeA2ABackend.MEGAMOE, True),
+        ):
+            with (
+                self.subTest(backend=backend),
+                patch.object(glm5_next, "get_parallel", return_value=parallel),
+                patch.object(glm5_next, "make_pp_layers", return_value=([], 0, 0)),
+                patch.object(glm5_next, "get_moe_a2a_backend", return_value=backend),
+                patch.object(glm5_next, "_is_cuda", False),
+                patch.object(glm5_next, "_use_aiter_gfx95", False),
+            ):
+                model = Glm5NextModel(config)
+                self.assertEqual(model.enable_a2a_moe, gathers)
+
     def test_dflash_contracts_mhc_hidden_state_without_residual(self):
         model = Glm5NextModel.__new__(Glm5NextModel)
         nn.Module.__init__(model)
