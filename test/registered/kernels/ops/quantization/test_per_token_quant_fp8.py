@@ -115,5 +115,42 @@ def test_per_token_quant_fp8_rejects_unsupported_dtype():
         per_token_quant_fp8(input, output, scale)
 
 
+@pytest.mark.parametrize("dispatch", ["cta", "warp"])
+def test_local_quantization_preserves_global_dispatch(dispatch):
+    threshold = _warp_dispatch_num_tokens()
+    global_rows = threshold - 1 if dispatch == "cta" else threshold
+    local_rows = (global_rows + 3) // 4
+    input = torch.randn((local_rows * 4, 512), dtype=torch.bfloat16, device="cuda")
+    input[0].zero_()
+    ordered = (
+        input.reshape(4, local_rows, 512)
+        .transpose(0, 1)
+        .flatten(0, 1)[:global_rows]
+        .contiguous()
+    )
+    expected_q, expected_s = _run_impl(ordered, use_jit=True)
+    quantized, scales = [], []
+    for shard in input.chunk(4):
+        q = torch.empty_like(shard, dtype=torch.float8_e4m3fn)
+        scale = torch.empty((local_rows, 1), device="cuda", dtype=torch.float32)
+        per_token_quant_fp8(shard, q, scale, dispatch_num_tokens=global_rows)
+        quantized.append(q.view(torch.uint8))
+        scales.append(scale)
+    actual_q = (
+        torch.cat(quantized)
+        .reshape(4, local_rows, 512)
+        .transpose(0, 1)
+        .flatten(0, 1)[:global_rows]
+    )
+    actual_s = (
+        torch.cat(scales)
+        .reshape(4, local_rows, 1)
+        .transpose(0, 1)
+        .flatten(0, 1)[:global_rows]
+    )
+    _assert_bitwise_equal(actual_q.contiguous(), expected_q)
+    _assert_bitwise_equal(actual_s.contiguous(), expected_s)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))

@@ -26,7 +26,13 @@ def _jit_per_token_quant_fp8_module(dtype: torch.dtype) -> Module:
         math_mode,
         *args,
         cuda_files=["gemm/per_token_quant_fp8.cuh"],
-        cuda_wrappers=[("per_token_quant_fp8", f"per_token_quant_fp8<{args}>")],
+        cuda_wrappers=[
+            (
+                "per_token_quant_fp8_with_dispatch",
+                f"per_token_quant_fp8_with_dispatch<{args}>",
+            ),
+            ("per_token_quant_fp8", f"per_token_quant_fp8<{args}>"),
+        ],
         extra_cuda_cflags=["--use_fast_math"] if use_fast_math else [],
     )
 
@@ -39,7 +45,21 @@ def per_token_quant_fp8(
     input: torch.Tensor,
     output_q: torch.Tensor,
     output_s: torch.Tensor,
+    dispatch_num_tokens: int = -1,
 ) -> None:
-    """Dynamically quantize each row to FP8 E4M3."""
+    """Quantize rows to FP8 E4M3, optionally retaining a global dispatch count.
+
+    CP shards use the token count after gathering/reordering so CTA/warp
+    selection, including zero-scale behavior, matches the ordinary quantizer.
+    The default selects by the local input's row count as before.
+    """
+    if dispatch_num_tokens < -1:
+        raise ValueError("dispatch_num_tokens must be -1 or nonnegative")
     module = _jit_per_token_quant_fp8_module(input.dtype)
-    module.per_token_quant_fp8(input, output_q, output_s.view(output_s.shape[0], 1))
+    output_s = output_s.view(output_s.shape[0], 1)
+    if dispatch_num_tokens == -1:
+        module.per_token_quant_fp8(input, output_q, output_s)
+    else:
+        module.per_token_quant_fp8_with_dispatch(
+            input, output_q, output_s, dispatch_num_tokens
+        )
