@@ -306,6 +306,13 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     "Cannot price draft window KV without its exact geometry and dtype"
                 )
             self._fixed_overhead_bytes += layout.storage_tokens * draft_cell
+            # The peer TP width is learned after pool allocation. Reserve one
+            # shared restore scratch even without attention DP, since a wider
+            # prefill TP group can still send multiple draft head shards.
+            entries = 2 * kvc.spec_aux_config.dflash_draft_num_layers
+            self._fixed_overhead_bytes += (
+                layout.capacity * draft_cell + 2 * 8 * entries
+            )  # One uint64 pointer and scratch offset per K/V entry.
             self._draft_window_tokens = layout.usable_tokens
 
         # EAGLE/STANDALONE: assumes the draft shares the target's per-layer KV size,

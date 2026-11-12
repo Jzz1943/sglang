@@ -10,6 +10,7 @@ from sglang.srt.mem_cache.draft_window import (
     DraftWindowLayout,
     draft_window_size,
     draft_window_transfer_rows,
+    draft_window_transfer_span,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -105,6 +106,14 @@ def test_only_uniform_native_sliding_drafts_are_eligible():
                 draft_window_size(wrapped)
         else:
             assert draft_window_size(wrapped) == 2048
+
+
+def test_transfer_span_rejects_padding_and_cross_request_rows():
+    assert draft_window_transfer_span([10, 11, 4, 5], 8, 4) == (4, 6, 4)
+    assert draft_window_transfer_span([20], 8, 4) == (20, 0, 1)
+    for rows in ([], [0], [3, 4], [11, 12], [4, 6], list(range(4, 13))):
+        with pytest.raises(ValueError):
+            draft_window_transfer_span(rows, 8, 4)
 
 
 if __name__ == "__main__":

@@ -32,6 +32,8 @@ from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
     get_disagg,
     get_spec,
+    linear_attn_tp_size,
+    max_speculative_num_draft_tokens,
 )
 from sglang.srt.utils import is_npu
 from sglang.srt.utils.msgpack_utils import enc_hook, ext_hook
@@ -51,6 +53,48 @@ if TYPE_CHECKING:
 #########################
 # Constants & Enums
 #########################
+
+
+def draft_window_layouts_compatible(src: dict | None, dst: dict | None) -> bool:
+    """Allow NHD draft head shards to merge into a narrower decode TP group."""
+    if src == dst:
+        return True
+    if src is None or dst is None:
+        return False
+    geometry = (
+        "window",
+        "dtype",
+        "head_dim",
+        "v_head_dim",
+        "capacity",
+        "page_size",
+        "head_merge",
+    )
+    if any(src.get(key) != dst.get(key) for key in geometry):
+        return False
+    src_tp, dst_tp = src.get("tp_size", 0), dst.get("tp_size", 0)
+    src_heads, dst_heads = src.get("heads", 0), dst.get("heads", 0)
+    if not (
+        src_tp > 0
+        and dst_tp > 0
+        and src_tp % dst_tp == 0
+        and src_heads > 0
+        and src_heads * src_tp == dst_heads * dst_tp
+        and src.get("head_dim", 0) > 0
+        and src.get("v_head_dim", 0) > 0
+        and src.get("capacity", 0) > 0
+        and src.get("page_size", 0) > 0
+        and src.get("head_merge") == "packed_v1"
+    ):
+        return False
+    src_strides, dst_strides = src.get("strides", []), dst.get("strides", [])
+    return (
+        bool(src_strides)
+        and len(src_strides) == len(dst_strides)
+        and all(
+            a > 0 and a * src_tp == b * dst_tp for a, b in zip(src_strides, dst_strides)
+        )
+    )
 
 
 def pp_sync_polls(
@@ -1584,10 +1628,25 @@ def setup_state_kv_args(
         page = draft_token_to_kv_pool.page_size
         if any(stride % page for stride in page_strides):
             raise ValueError("Draft window transfer needs whole-token strides")
+        from sglang.srt.mem_cache.draft_window import DraftWindowLayout
+
+        capacity = DraftWindowLayout(
+            draft_token_to_kv_pool.draft_window_size,
+            page,
+            2,
+            max_speculative_num_draft_tokens(),
+        ).capacity
         kv_args.draft_window_kv_layout = {
             "window": draft_token_to_kv_pool.draft_window_size,
             "dtype": str(draft_token_to_kv_pool.dtype),
             "strides": [stride // page for stride in page_strides],
+            "capacity": capacity,
+            "page_size": page,
+            "head_merge": "packed_v1",
+            "tp_size": linear_attn_tp_size(),
+            "heads": draft_token_to_kv_pool.head_num,
+            "head_dim": draft_token_to_kv_pool.head_dim,
+            "v_head_dim": draft_token_to_kv_pool.v_head_dim,
         }
         append_state_component(
             kv_args,

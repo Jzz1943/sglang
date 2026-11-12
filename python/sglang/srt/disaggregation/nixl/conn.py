@@ -18,7 +18,12 @@ import torch
 if TYPE_CHECKING:
     from sglang.srt.disaggregation.common.staging_handler import StagingTransferInfo
 
-from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
+from sglang.srt.disaggregation.base.conn import (
+    KVArgs,
+    KVPoll,
+    KVTransferDestination,
+    StateType,
+)
 from sglang.srt.disaggregation.common.conn import (
     ABORT_TAG,
     AbortNotification,
@@ -640,6 +645,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
         self._prepared_state_plans: Dict[str, _PreparedStatePlan] = {}
         self._state_layout_rejections: Dict[str, str] = {}
+        self._draft_window_copies = {}
+        self._draft_window_merger = None
+        self.draft_window_slot_events = None
         self.kv_buffer_tensors = None
         self.prep_handles: Dict[str, Any] = {}
         self.prep_handle_slice_src: Optional[Tuple[Any, int, int, int]] = (
@@ -3080,6 +3088,58 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         self._post_xfer(xfer_handle, "Failed to post SWA state slice transfer")
         return xfer_handle
 
+    def _send_draft_window_state_slice(
+        self,
+        peer_name,
+        src_ptrs,
+        src_lens,
+        src_indices,
+        dst_ptrs,
+        dst_lens,
+        dst_indices,
+        dst_gpu_id,
+        decode_tp_size,
+        decode_tp_rank,
+    ):
+        # A private request slot is not readable until every source has sent
+        # its head plane and decode restores NHD order. This keeps network
+        # writes contiguous without a second per-request staging allocation.
+        from sglang.srt.mem_cache.draft_window import draft_window_transfer_span
+
+        if self.state_tp_size % decode_tp_size or self.state_tp_size < decode_tp_size:
+            raise ValueError("Draft window head merging requires divisible TP sizes")
+        ratio = self.state_tp_size // decode_tp_size
+        src_rank = self.kv_args.engine_rank % self.state_tp_size
+        dst_rank = decode_tp_rank % decode_tp_size
+        if src_rank // ratio != dst_rank:
+            return None
+        if not (len(src_ptrs) == len(dst_ptrs) == len(src_lens) == len(dst_lens)):
+            raise ValueError("Draft window transfer needs matching K/V entries")
+        if any(a <= 0 or a * ratio != b for a, b in zip(src_lens, dst_lens)):
+            raise ValueError("Draft window head shard strides do not match TP sizes")
+        layout = self.draft_window_kv_layout
+        if layout.get("head_merge") != "packed_v1":
+            raise ValueError("Peer did not negotiate packed draft head merging")
+        slot_base, _, rows = draft_window_transfer_span(
+            dst_indices, layout["capacity"], layout["page_size"]
+        )
+        packed_ptrs = [
+            pointer + slot_base * dst_stride + (src_rank % ratio) * rows * src_stride
+            for pointer, src_stride, dst_stride in zip(dst_ptrs, src_lens, dst_lens)
+        ]
+        return self._send_kvcache_generic(
+            peer_name=peer_name,
+            src_data_ptrs=src_ptrs,
+            dst_data_ptrs=packed_ptrs,
+            item_lens=src_lens,
+            prefill_data_indices=np.asarray(src_indices, dtype=np.int32),
+            dst_data_indices=np.arange(rows, dtype=np.int32),
+            dst_gpu_id=dst_gpu_id,
+            state_type=StateType.DRAFT_WINDOW,
+            force_flat=True,
+            bypass_prepped=True,
+        )
+
     def maybe_send_extra(
         self,
         peer_name: str,
@@ -3162,25 +3222,39 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             if st == StateType.DRAFT_WINDOW:
                 # CP-TP sharing gives draft MHA the full state TP width even
                 # when the target MLA attention TP is one.
-                if self.state_tp_size != decode_tp_size or src_lens != dst_lens:
-                    raise ValueError(
-                        "Draft window transfer requires matching draft TP and dtype/layout"
-                    )
                 if len(src_indices) != len(dst_indices):
                     raise ValueError(
                         "Draft window transfer needs the complete aligned suffix"
                     )
-                h = self._send_kvcache_generic(
-                    peer_name=peer_name,
-                    src_data_ptrs=src_ptrs,
-                    dst_data_ptrs=dst_ptrs,
-                    item_lens=src_lens,
-                    prefill_data_indices=np.asarray(src_indices, dtype=np.int32),
-                    dst_data_indices=np.asarray(dst_indices, dtype=np.int32),
-                    dst_gpu_id=dst_gpu_id,
-                    state_type=st,
-                    force_flat=True,
-                )
+                if self.state_tp_size != decode_tp_size:
+                    h = self._send_draft_window_state_slice(
+                        peer_name,
+                        src_ptrs,
+                        src_lens,
+                        src_indices,
+                        dst_ptrs,
+                        dst_lens,
+                        dst_indices,
+                        dst_gpu_id,
+                        decode_tp_size,
+                        decode_tp_rank,
+                    )
+                else:
+                    if src_lens != dst_lens:
+                        raise ValueError(
+                            "Draft window transfer requires matching row strides"
+                        )
+                    h = self._send_kvcache_generic(
+                        peer_name=peer_name,
+                        src_data_ptrs=src_ptrs,
+                        dst_data_ptrs=dst_ptrs,
+                        item_lens=src_lens,
+                        prefill_data_indices=np.asarray(src_indices, dtype=np.int32),
+                        dst_data_indices=np.asarray(dst_indices, dtype=np.int32),
+                        dst_gpu_id=dst_gpu_id,
+                        state_type=st,
+                        force_flat=True,
+                    )
             elif st == StateType.MAMBA:
                 if self.state_tp_size != decode_tp_size:
                     if 0 in src_dims:
@@ -3341,6 +3415,46 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 )
             if h is not None:
                 yield h
+
+    def merge_draft_window_heads(self, receiver):
+        if self.draft_window_slot_events is None:
+            raise RuntimeError("Draft window slot fences have not been connected")
+        layout = self.draft_window_kv_layout
+        span = receiver._draft_window_span
+        slot = (span[0] - layout["page_size"]) // layout["capacity"] + 1
+        pending = _DraftWindowCopy()
+        # Install the fence before launching anything. A launch failure must
+        # not make an unproven GPU write look safe to recycle.
+        self._draft_window_copies[receiver.bootstrap_room] = pending
+        self.draft_window_slot_events[slot] = pending
+        if self._draft_window_merger is None:
+            from sglang.kernels.ops.kvcache.draft_window_transfer import (
+                DraftWindowHeadMerger,
+            )
+
+            index = self.kv_args.state_types.index(StateType.DRAFT_WINDOW)
+            self._draft_window_merger = DraftWindowHeadMerger(
+                self.kv_args.state_data_ptrs[index],
+                self.kv_args.state_item_lens[index],
+                layout["capacity"],
+                device=f"cuda:{self.kv_args.gpu_id}",
+            )
+        pending.event = self._draft_window_merger.enqueue(
+            span, receiver._draft_window_shards
+        )
+        return pending
+
+    def is_abort_release_safe(self, bootstrap_room: int, required_acks: int) -> bool:
+        pending = getattr(self, "_draft_window_copies", {}).get(bootstrap_room)
+        return (pending is None or pending.query()) and super().is_abort_release_safe(
+            bootstrap_room, required_acks
+        )
+
+    def clear_deferred_abort_state(self, bootstrap_room: int) -> None:
+        super().clear_deferred_abort_state(bootstrap_room)
+        pending = getattr(self, "_draft_window_copies", {}).get(bootstrap_room)
+        if pending is not None and pending.query():
+            self._draft_window_copies.pop(bootstrap_room)
 
     def add_transfer_request(
         self,
@@ -3623,8 +3737,85 @@ class NixlKVSender(CommonKVSender):
     pass
 
 
+@dataclasses.dataclass
+class _DraftWindowCopy:
+    event: Any = None
+
+    def query(self) -> bool:
+        # None represents an armed operation whose completion is not proven.
+        return self.event is not None and self.event.query()
+
+
 class NixlKVReceiver(CommonKVReceiver):
-    pass
+    _draft_window_span = None
+    _draft_window_shards = 1
+    _draft_window_copy = None
+
+    def send_metadata(
+        self,
+        kv_indices,
+        aux_index=None,
+        state_indices=None,
+        decode_prefix_len=None,
+        destination=KVTransferDestination.DEVICE,
+        device_kv_indices=None,
+    ):
+        from sglang.srt.mem_cache.draft_window import draft_window_transfer_span
+
+        layout = getattr(self.kv_mgr, "draft_window_kv_layout", None)
+        info = getattr(self, "prefill_info", None)
+        source = getattr(info, "draft_window_kv_layout", None)
+        if (
+            layout
+            and source
+            and source.get("tp_size", self.kv_mgr.attn_tp_size)
+            > self.kv_mgr.attn_tp_size
+        ):
+            index = self.kv_mgr.kv_args.state_types.index(StateType.DRAFT_WINDOW)
+            if state_indices is None or index >= len(state_indices):
+                raise ValueError("Missing draft window receive suffix")
+            indices = state_indices[index]
+            if indices is not None and len(indices):
+                self._draft_window_span = draft_window_transfer_span(
+                    indices, layout["capacity"], layout["page_size"]
+                )
+                self._draft_window_shards = (
+                    source["tp_size"] // self.kv_mgr.attn_tp_size
+                )
+        return super().send_metadata(
+            kv_indices,
+            aux_index=aux_index,
+            state_indices=state_indices,
+            decode_prefix_len=decode_prefix_len,
+            destination=destination,
+            device_kv_indices=device_kv_indices,
+        )
+
+    def _poll(self) -> KVPoll:
+        status = super()._poll()
+        if status != KVPoll.Success or self._draft_window_span is None:
+            return status
+        if self._draft_window_copy is None:
+            try:
+                self._draft_window_copy = self.kv_mgr.merge_draft_window_heads(self)
+            except Exception as error:
+                self.kv_mgr.record_failure(self.bootstrap_room, str(error))
+                self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
+                self.conclude_state = KVPoll.Failed
+                return KVPoll.Failed
+        return (
+            KVPoll.Success if self._draft_window_copy.query() else KVPoll.Transferring
+        )
+
+    def _clear(self) -> None:
+        if not self._owns_bootstrap_room:
+            return
+        super()._clear()
+        pending = getattr(self.kv_mgr, "_draft_window_copies", {}).get(
+            self.bootstrap_room
+        )
+        if pending is not None and pending.query():
+            self.kv_mgr._draft_window_copies.pop(self.bootstrap_room)
 
 
 class NixlKVBootstrapServer(CommonKVBootstrapServer):

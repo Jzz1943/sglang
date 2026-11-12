@@ -46,6 +46,7 @@ from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
+    draft_window_layouts_compatible,
     filter_kv_indices_for_cp_rank,
     filter_kv_indices_for_shard_rank,
     get_dsv41_spec_layout,
@@ -1400,10 +1401,12 @@ class CommonKVManager(BaseKVManager):
                 f"must use the same --dsv4-attn-backend and SGLANG_DSV4_KV_LAYOUT."
             )
 
-        if self.draft_window_kv_layout != info.draft_window_kv_layout:
+        if not draft_window_layouts_compatible(
+            info.draft_window_kv_layout, self.draft_window_kv_layout
+        ):
             raise RuntimeError(
                 "Draft window KV layout mismatch: enable matching window KV, "
-                "draft dtype and TP layout on both PD servers"
+                "draft dtype and compatible head shards on both PD servers"
             )
 
         local_layout = self.dsv41_spec_layout
@@ -1538,6 +1541,16 @@ class CommonKVManager(BaseKVManager):
                 required_prefill_response_num = 1
             else:
                 required_prefill_response_num = info.attn_tp_size // self.attn_tp_size
+
+        if (
+            getattr(self, "draft_window_kv_layout", None) is not None
+            and info.draft_window_kv_layout is not None
+            and info.draft_window_kv_layout.get("tp_size", 0) > self.attn_tp_size
+        ):
+            # MLA needs only one source for its replicated KV, but draft KV
+            # and recurrent states need every head shard feeding this DP group.
+            target_tp_rank = None
+            required_prefill_response_num = len(target_tp_ranks)
 
         # CP rank mapping — decode cp size should be equal to 1
         assert self.attn_cp_size == 1, (

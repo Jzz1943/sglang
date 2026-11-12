@@ -6,6 +6,20 @@ import numpy as np
 import torch
 
 
+def draft_window_transfer_span(indices, capacity: int, page_size: int):
+    """Validate one request-private consecutive ring suffix."""
+    rows = np.asarray(indices, dtype=np.int64)
+    if capacity <= 0 or page_size <= 0 or not 0 < len(rows) <= capacity:
+        raise ValueError("Invalid draft window transfer length")
+    if rows[0] < page_size:
+        raise ValueError("Draft window transfer cannot use the padding slot")
+    base = page_size + (int(rows[0]) - page_size) // capacity * capacity
+    start = int(rows[0]) - base
+    if not np.array_equal(rows, base + (start + np.arange(len(rows))) % capacity):
+        raise ValueError("Draft window transfer must stay in one consecutive ring slot")
+    return base, start, len(rows)
+
+
 def draft_window_size(config) -> int:
     """Require one native window on every draft layer, rather than a model name."""
     text = getattr(config, "hf_text_config", None)

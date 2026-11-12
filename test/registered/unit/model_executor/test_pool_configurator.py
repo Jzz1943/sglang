@@ -1511,17 +1511,24 @@ class TestDflashDraftKvBudget(CustomTestCase):
                 )
             ),
         )
-        with mock_cpu_env():
-            cfg = DefaultPoolConfigurator(mr)
-            # 5 owners, 20 rows each, plus one padding page: 104 draft rows.
-            for budget in (1_000_000, 2_000_000):
-                actual = cfg.calculate_pool_sizes(budget, 4)
-                expected = ((budget - 104 * 100) // 2048) // 4 * 4
-                self.assertEqual(actual.max_total_num_tokens, expected)
-                self.assertEqual(actual.draft_window_tokens, 100)
-            capped = cfg.calculate_pool_sizes_from_max_tokens(513, 4)
-            self.assertEqual(capped.max_total_num_tokens, 512)
-            self.assertEqual(capped.draft_window_tokens, 100)
+        for dp in (1, 2, 4):
+            with (
+                self.subTest(attention_dp=dp),
+                mock_cpu_env(tp_size=dp),
+                get_parallel().override(attn_dp_size=dp, attn_tp_size=1),
+            ):
+                cfg = DefaultPoolConfigurator(mr)
+                # Keep the mock per-worker geometry constant to isolate the
+                # single shared unpack scratch from request-count scaling.
+                scratch = 20 * 100 + 2 * 8 * 4
+                for budget in (1_000_000, 2_000_000):
+                    actual = cfg.calculate_pool_sizes(budget, 4)
+                    expected = ((budget - 104 * 100 - scratch) // 2048) // 4 * 4
+                    self.assertEqual(actual.max_total_num_tokens, expected)
+                    self.assertEqual(actual.draft_window_tokens, 100)
+                capped = cfg.calculate_pool_sizes_from_max_tokens(513, 4)
+                self.assertEqual(capped.max_total_num_tokens, 512)
+                self.assertEqual(capped.draft_window_tokens, 100)
 
     def test_hybrid_swa_budget_shrinks_by_draft_pool(self):
         """The HybridSWA budget must charge the DFLASH draft pool."""

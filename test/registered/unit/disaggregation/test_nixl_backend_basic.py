@@ -1,5 +1,6 @@
 """Basic CPU unit tests for NIXL disaggregation control paths."""
 
+import ctypes
 import json
 import os
 import sys
@@ -14,7 +15,7 @@ import numpy as np
 import requests
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
-from sglang.srt.disaggregation.common.conn import CommonKVManager
+from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVReceiver
 from sglang.srt.disaggregation.common.staging_handler import PrefillStagingContext
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -24,6 +25,7 @@ from sglang.srt.disaggregation.nixl.conn import (
     NixlKVReceiver,
     NixlKVSender,
     TransferInfo,
+    _DraftWindowCopy,
 )
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -294,6 +296,157 @@ class TestNixlEmptyStateTransfer(CustomTestCase):
                 )
             )
         mgr._send_kvcache_generic.assert_not_called()
+
+    def test_draft_window_bulk_head_planes_preserve_private_slot(self):
+        src_indices, dst_indices = [4, 5, 6], [6, 1, 2]
+        for dst_tp in (2, 1):
+            for dst_rank in range(4):
+                with self.subTest(dst_tp=dst_tp, dst_rank=dst_rank):
+                    ratio = 4 // dst_tp
+                    destination = [
+                        np.full((9, ratio * 4), 255, np.uint8) for _ in range(4)
+                    ]
+                    wanted = [np.empty((3, ratio, 4), np.uint8) for _ in range(4)]
+                    for src_rank in range(4):
+                        source = [
+                            np.arange(32, dtype=np.uint8).reshape(8, 4)
+                            + src_rank * 32
+                            + entry * 3
+                            for entry in range(4)
+                        ]
+                        mgr = object.__new__(NixlKVManager)
+                        mgr.state_tp_size = 4
+                        mgr.is_mla_backend = True
+                        mgr.kv_args = SimpleNamespace(
+                            engine_rank=src_rank,
+                            gpu_id=0,
+                            state_types=[StateType.DRAFT_WINDOW],
+                            state_data_ptrs=[[array.ctypes.data for array in source]],
+                            state_item_lens=[[4] * 4],
+                            state_layer_ids=[[]],
+                        )
+                        mgr.draft_window_kv_layout = dict(
+                            capacity=6, page_size=1, head_merge="packed_v1"
+                        )
+                        mgr._state_layout_rejections = {}
+                        mgr._prepared_state_plans = {}
+                        mgr.agent = MagicMock()
+                        mgr.agent.get_xfer_descs.side_effect = lambda rows, kind: rows
+
+                        def copy_descriptors(operation, src, dst, peer):
+                            # Contiguous source rows require one block per entry,
+                            # including when the final NHD destination wraps.
+                            self.assertEqual(len(src), len(source))
+                            for a, b in zip(src, dst):
+                                self.assertEqual(int(a[1]), int(b[1]))
+                                ctypes.memmove(int(b[0]), int(a[0]), int(a[1]))
+                            return "window-handle"
+
+                        mgr.agent.initialize_xfer.side_effect = copy_descriptors
+                        mgr._post_xfer = MagicMock()
+                        handles = list(
+                            mgr.maybe_send_extra(
+                                "decode",
+                                [src_indices],
+                                [[array.ctypes.data for array in destination]],
+                                [dst_indices],
+                                0,
+                                dst_tp,
+                                decode_tp_rank=dst_rank,
+                                dst_state_item_lens=[[ratio * 4] * 4],
+                            )
+                        )
+                        if src_rank // ratio == dst_rank % dst_tp:
+                            self.assertEqual(handles, ["window-handle"])
+                            for entry in range(4):
+                                wanted[entry][:, src_rank % ratio, :] = source[entry][
+                                    src_indices
+                                ]
+                        else:
+                            mgr.agent.initialize_xfer.assert_not_called()
+                    for actual, expected in zip(destination, wanted):
+                        # Independent CPU oracle for the wire representation.
+                        packed = actual[1:4].copy().reshape(ratio, 3, 4)
+                        np.testing.assert_array_equal(
+                            packed.transpose(1, 0, 2), expected
+                        )
+                        actual[dst_indices] = packed.transpose(1, 0, 2).reshape(
+                            3, ratio * 4
+                        )
+                        np.testing.assert_array_equal(
+                            actual[dst_indices], expected.reshape(3, ratio * 4)
+                        )
+                        self.assertTrue((actual[[0, 7, 8]] == 255).all())
+
+    def test_draft_window_ready_and_abort_wait_for_gpu_restore(self):
+        pending = _DraftWindowCopy()
+        manager = object.__new__(NixlKVManager)
+        manager._draft_window_copies = {42: pending}
+        with patch.object(CommonKVManager, "is_abort_release_safe", return_value=True):
+            self.assertFalse(manager.is_abort_release_safe(42, 2))
+            event = MagicMock()
+            event.query.return_value = False
+            pending.event = event
+            receiver = object.__new__(NixlKVReceiver)
+            receiver.bootstrap_room = 42
+            receiver.kv_mgr = manager
+            manager.attn_tp_size = 2
+            manager.draft_window_kv_layout = dict(capacity=8, page_size=4)
+            manager.kv_args = SimpleNamespace(state_types=[StateType.DRAFT_WINDOW])
+            receiver.prefill_info = SimpleNamespace(
+                draft_window_kv_layout={"tp_size": 4}
+            )
+            with patch.object(CommonKVReceiver, "send_metadata") as publish:
+                receiver.send_metadata(
+                    np.empty(0, dtype=np.int32), state_indices=[[18, 19, 12]]
+                )
+                publish.assert_called_once()
+                self.assertEqual(receiver._draft_window_span, (12, 6, 3))
+                self.assertEqual(receiver._draft_window_shards, 2)
+            receiver._draft_window_copy = None
+            manager.merge_draft_window_heads = MagicMock(return_value=pending)
+            with patch.object(CommonKVReceiver, "_poll", return_value=KVPoll.Success):
+                self.assertEqual(receiver._poll(), KVPoll.Transferring)
+                self.assertFalse(manager.is_abort_release_safe(42, 2))
+                event.query.return_value = True
+                self.assertEqual(receiver._poll(), KVPoll.Success)
+                self.assertTrue(manager.is_abort_release_safe(42, 2))
+                manager.merge_draft_window_heads.assert_called_once_with(receiver)
+            with patch.object(
+                CommonKVManager, "is_abort_release_safe", return_value=False
+            ):
+                self.assertFalse(manager.is_abort_release_safe(42, 2))
+
+        # A repeated clear from an old receiver must not erase the completion
+        # record of a newer transfer that reused the bootstrap room.
+        receiver._owns_bootstrap_room = False
+        with patch.object(CommonKVReceiver, "_clear") as clear:
+            receiver._clear()
+            clear.assert_not_called()
+        self.assertIs(manager._draft_window_copies[42], pending)
+        receiver._owns_bootstrap_room = True
+        with patch.object(CommonKVReceiver, "_clear") as clear:
+            receiver._clear()
+            clear.assert_called_once()
+        self.assertNotIn(42, manager._draft_window_copies)
+
+    def test_failed_head_restore_keeps_the_window_slot_fenced(self):
+        manager = object.__new__(NixlKVManager)
+        manager.draft_window_slot_events = {}
+        manager._draft_window_copies = {}
+        manager.draft_window_kv_layout = dict(capacity=8, page_size=4)
+        manager._draft_window_merger = MagicMock()
+        manager._draft_window_merger.enqueue.side_effect = RuntimeError("launch failed")
+        receiver = SimpleNamespace(
+            bootstrap_room=42, _draft_window_span=(12, 6, 3), _draft_window_shards=2
+        )
+        with self.assertRaisesRegex(RuntimeError, "launch failed"):
+            manager.merge_draft_window_heads(receiver)
+        fence = manager._draft_window_copies[42]
+        self.assertIs(manager.draft_window_slot_events[2], fence)
+        self.assertFalse(fence.query())
+        with patch.object(CommonKVManager, "is_abort_release_safe", return_value=True):
+            self.assertFalse(manager.is_abort_release_safe(42, 2))
 
     def test_prepared_mamba_rejects_stride_mismatch_before_fallback(self):
         """Different SSM dtypes must not write into the wrong decode request slot."""

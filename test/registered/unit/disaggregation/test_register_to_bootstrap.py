@@ -102,6 +102,67 @@ class TestRegisterToBootstrap(CustomTestCase):
                     manager.try_ensure_parallel_info("prefill:8998")
                 self.assertEqual(manager.prefill_info_table, {})
 
+    def test_draft_window_layout_and_rank_mapping_for_attention_dp(self):
+        from types import SimpleNamespace
+
+        from sglang.srt.disaggregation.common.conn import CommonKVManager
+        from sglang.srt.disaggregation.utils import draft_window_layouts_compatible
+
+        source = dict(
+            window=2048,
+            dtype="torch.float8_e4m3fn",
+            strides=[256, 256],
+            tp_size=4,
+            capacity=2560,
+            page_size=256,
+            head_merge="packed_v1",
+            heads=2,
+            head_dim=128,
+            v_head_dim=128,
+        )
+        for dst_tp in (2, 1):
+            ratio = 4 // dst_tp
+            destination = source | dict(
+                tp_size=dst_tp, heads=2 * ratio, strides=[256 * ratio] * 2
+            )
+            self.assertTrue(draft_window_layouts_compatible(source, destination))
+            for mismatch in (
+                dict(heads=3),
+                dict(strides=[256, 256]),
+                dict(head_dim=64),
+                dict(dtype="torch.bfloat16"),
+                dict(capacity=5120),
+                dict(page_size=128),
+                dict(head_merge="legacy"),
+            ):
+                with self.subTest(dst_tp=dst_tp, mismatch=mismatch):
+                    self.assertFalse(
+                        draft_window_layouts_compatible(source, destination | mismatch)
+                    )
+            for rank in range(4):
+                manager = object.__new__(CommonKVManager)
+                manager.attn_tp_size = dst_tp
+                manager.kv_args = SimpleNamespace(engine_rank=rank)
+                manager.is_mla_backend = manager.is_hybrid_mla_backend = True
+                manager.attn_cp_size, manager.attn_cp_rank = 1, 0
+                manager.pp_size, manager.pp_rank = 1, 0
+                manager.draft_window_kv_layout = destination
+                peer = SimpleNamespace(
+                    attn_tp_size=4,
+                    attn_cp_size=1,
+                    pp_size=1,
+                    enable_kv_cache_sharding=False,
+                    draft_window_kv_layout=source,
+                )
+                manager._resolve_rank_mapping(peer)
+                first = (rank % dst_tp) * ratio
+                self.assertEqual(
+                    peer.target_tp_ranks, list(range(first, first + ratio))
+                )
+                self.assertIsNone(peer.target_tp_rank)
+                self.assertEqual(peer.required_prefill_response_num, ratio)
+                self.assertEqual(peer.required_dst_info_num, 1)
+
     @patch("sglang.srt.disaggregation.common.conn.requests.put")
     def test_rust_attention_dp_replicates_complete_topology_across_hosts(
         self, mock_put

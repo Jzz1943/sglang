@@ -537,6 +537,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 "(e.g. GQA, MHA). MLA models should not set this flag."
             )
         self.kv_manager = self._init_kv_manager()
+        if self.draft_window_kv:
+            # Network unpack writes obey the same slot-reuse fence as forwards.
+            self.kv_manager.draft_window_slot_events = self._draft_window_slot_events
         if self.enable_staging:
             self.transfer_queue._init_staging_handler(self.kv_manager)
 
