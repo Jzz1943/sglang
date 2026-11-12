@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 from torch import nn
@@ -10,8 +10,13 @@ from sglang.srt.arg_groups.speculative_hook import _handle_dflash
 from sglang.srt.environ import envs
 from sglang.srt.layers import linear, vocab_parallel_embedding
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from sglang.srt.model_executor.cuda_graph_buffer_registry import build_decode_registry
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+    DecodeCudaGraphRunner,
+    build_replay_fb_view,
+)
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative import dflash_info
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
@@ -168,6 +173,154 @@ class TestDFlashDPEmbedding(CustomTestCase):
 
 
 class TestDFlashDPMetadata(CustomTestCase):
+    @staticmethod
+    def _runner():
+        runner = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
+        runner.ragged_verify_mode = False
+        runner.captured_req_width = 8
+        runner.require_mlp_tp_gather = True
+        runner.require_mlp_sync = True
+        runner.disable_padding = False
+        runner.max_bs = 4
+        runner.record_nolora_graph = False
+        runner._verify_logits_processor = None
+        runner.is_encoder_decoder = False
+        runner.enable_two_batch_overlap = False
+        runner.model_runner = SimpleNamespace(
+            spec_algorithm=SimpleNamespace(is_ngram=lambda: False)
+        )
+        return runner
+
+    @staticmethod
+    def _forward(counts, rank):
+        bs = counts[rank]
+        ids = torch.arange(bs * 8, dtype=torch.long)
+        forward = ForwardBatch(
+            forward_mode=ForwardMode.TARGET_VERIFY if bs else ForwardMode.IDLE,
+            batch_size=bs,
+            input_ids=ids,
+            req_pool_indices=torch.arange(1, bs + 1),
+            seq_lens=torch.full((bs,), 16, dtype=torch.long),
+            seq_lens_cpu=torch.full((bs,), 16, dtype=torch.long),
+            seq_lens_sum=bs * 16,
+            positions=ids,
+            out_cache_loc=ids + 100,
+            original_global_num_tokens_cpu=counts,
+            can_run_decode_cuda_graph=True,
+            spec_info=DFlashVerifyInput(ids, ids, 8),
+            mamba_track_indices=torch.arange(1, bs + 1),
+            mamba_track_mask=torch.ones(bs, dtype=torch.bool),
+        )
+        forward.init_mlp_sync_metadata(
+            SimpleNamespace(
+                dp_spec_prefill_coordination_applied=False,
+                global_num_tokens=counts,
+                global_num_tokens_for_logprob=counts,
+                can_run_decode_cuda_graph=True,
+                can_run_dp_draft_cuda_graph=False,
+            ),
+            device="cpu",
+        )
+        return forward
+
+    def test_verify_graph_uses_the_same_bucket_with_idle_peers(self):
+        runner = self._runner()
+        for counts in ([1, 0], [0, 1], [2, 1], [0, 2, 0, 1]):
+            for rank in range(len(counts)):
+                with self.subTest(counts=counts, rank=rank):
+                    batch = self._forward(counts, rank)
+                    self.assertTrue(runner.can_run_graph(batch))
+                    self.assertEqual(runner._max_dp_batch_size(batch), max(counts))
+                    self.assertEqual(
+                        batch.global_num_tokens_cpu, [n * 8 for n in counts]
+                    )
+                    batch.can_run_decode_cuda_graph = False
+                    self.assertFalse(runner.can_run_graph(batch))
+        batch = self._forward([5, 0], 1)
+        self.assertFalse(runner.can_run_graph(batch))
+
+    def test_active_to_idle_replay_clears_state_and_kv_destinations(self):
+        reg = build_decode_registry(
+            device=torch.device("cpu"),
+            max_bs=2,
+            max_num_token=16,
+            seq_len_fill_value=1,
+            cache_loc_dtype=torch.int64,
+            enable_mamba_track=True,
+            require_gathered_buffer=True,
+            require_mlp_tp_gather=True,
+            num_dp_ranks=2,
+            share_pool=False,
+        )
+        # Reuse the same buffers: stale live rows must not survive an idle turn.
+        for counts, rank in [([2, 1], 0), ([0, 2], 0), ([1, 0], 0)]:
+            batch = self._forward(counts, rank)
+            bs = max(counts)
+            reg.fill_from(
+                batch,
+                raw_bs=batch.batch_size,
+                padded_bs=bs,
+                raw_num_tokens=batch.batch_size * 8,
+                padded_num_tokens=bs * 8,
+            )
+            buffers = SimpleNamespace(
+                **{name: reg.get_slot(name).buffer for name in reg.slot_names()}
+            )
+            for name in ("req_pool_indices", "mamba_track_indices", "mamba_track_mask"):
+                self.assertFalse(buffers.__dict__[name][batch.batch_size : bs].any())
+            self.assertFalse(buffers.out_cache_loc[batch.batch_size * 8 : bs * 8].any())
+            torch.testing.assert_close(
+                buffers.global_num_tokens_gpu,
+                torch.full((2,), bs * 8, dtype=torch.int32),
+            )
+            view = build_replay_fb_view(
+                batch,
+                buffers,
+                bs,
+                batch.batch_size,
+                bs * 8,
+                [bs * 8] * 2,
+                1,
+                ForwardMode.TARGET_VERIFY,
+                False,
+            )
+            self.assertEqual(view.num_padding, bs - batch.batch_size)
+            self.assertEqual(view.actual_forward_mode, batch.forward_mode)
+            self.assertEqual(view.forward_mode, ForwardMode.TARGET_VERIFY)
+
+    def test_idle_worker_keeps_verify_graph_admission(self):
+        from sglang.srt.speculative import dflash_worker_v2
+
+        forward = self._forward([1, 0], 1)
+        target = SimpleNamespace(forward_batch_generation=Mock())
+        worker = SimpleNamespace(
+            device="cpu",
+            block_size=8,
+            _target_worker=target,
+            _validate_phase1_sampling_support=Mock(),
+            _make_next_draft_input_decode=lambda **kwargs: SimpleNamespace(**kwargs),
+        )
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.IDLE,
+            is_extend_in_batch=False,
+            spec_info=None,
+        )
+        with (
+            patch.object(
+                dflash_worker_v2,
+                "get_parallel",
+                return_value=SimpleNamespace(attn_dp_enabled=True),
+            ),
+            patch.object(
+                DFlashVerifyInput, "prepare_for_verify", return_value=(forward, True)
+            ),
+        ):
+            dflash_worker_v2.DFlashWorkerV2.forward_batch_generation(worker, batch)
+        self.assertTrue(forward.can_run_decode_cuda_graph)
+        self.assertIs(
+            target.forward_batch_generation.call_args.kwargs["forward_batch"], forward
+        )
+
     def test_deferred_verify_preserves_live_inputs_until_final_planning(self):
         """Early graph loading must not replace an idle or unequal DP batch's live rows."""
         for mode in (ForwardMode.IDLE, ForwardMode.DECODE):

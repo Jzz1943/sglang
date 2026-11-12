@@ -2609,11 +2609,12 @@ class DFlashWorkerV2(BaseSpecWorker):
                 idle_verify_forward_batch, _ = idle_verify_input.prepare_for_verify(
                     batch, self._target_worker, defer_metadata_init=True
                 )
-                # Force eager: the active ranks run eager verify when any DP
-                # rank is idle (see the idle-guard below); a graph-replaying
-                # idle rank would disagree with them on DP-gather segment
-                # offsets (padded bucket vs raw counts).
-                idle_verify_forward_batch.can_run_decode_cuda_graph = False
+                # Both active and idle ranks replay the same maximum-DP bucket.
+                # The runner pads the idle rank to that bucket and resets its
+                # KV writes / Mamba state indices to padding-only destinations.
+                # Keep metadata planning deferred, just like active verify.
+                if _is_npu:
+                    idle_verify_forward_batch.can_run_decode_cuda_graph = False
                 self._target_worker.forward_batch_generation(
                     batch=None,
                     forward_batch=idle_verify_forward_batch,
@@ -3050,12 +3051,11 @@ class DFlashWorkerV2(BaseSpecWorker):
         batch.seq_lens_cpu = seq_lens_cpu_backup
         batch.seq_lens_sum = seq_lens_sum_backup
 
-        # Idle-DP guard: an idle rank's eager verify contributes raw scheduler
-        # counts while a graph-replaying rank assumes the padded bucket, so
-        # their DP-gather segment offsets disagree. Fall back to eager verify
-        # whenever any DP rank is idle this round.
+        # The CUDA runner supports fully padded idle peers. Keep the existing
+        # NPU fallback until its active/idle graph layout has been validated.
         if (
-            get_parallel().attn_dp_enabled
+            _is_npu
+            and get_parallel().attn_dp_enabled
             and verify_forward_batch.original_global_num_tokens_cpu is not None
             and min(verify_forward_batch.original_global_num_tokens_cpu) == 0
         ):
@@ -3063,7 +3063,7 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         # Mixed-round guard: an extend rank's raw token counts disagree with
         # the verify batch's spec-scaled counts on the DP-gather layout; run
-        # eager, symmetric with the idle guard above.
+        # eager on every DP rank. Idle-only peers use the decode graph instead.
         if get_parallel().attn_dp_enabled and batch.is_extend_in_batch:
             verify_forward_batch.can_run_decode_cuda_graph = False
 
