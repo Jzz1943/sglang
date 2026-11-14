@@ -384,8 +384,31 @@ class TestWeightOnlyFp4WeightCreation(CustomTestCase):
 
 
 class TestWeightOnlyFp4BackendSelection(CustomTestCase):
-    """The NVFP4 weight-only linear follows --fp4-gemm-backend; only the cuDNN
-    and CuTe-DSL FlashInfer backends implement bf16 x fp4."""
+    """Weight-only FP4 backend selection and MoE runner contracts."""
+
+    def test_mxfp4_router_scale_is_forwarded_through_wrapper(self):
+        from sglang.srt.layers.moe.fused_moe_triton.layer import (
+            _fuses_routed_scaling_factor_in_topk,
+        )
+        from sglang.srt.layers.moe.utils import MoeRunnerBackend
+
+        method = compressed_tensors.CompressedTensorsFusedMoEMethod(None)
+        for scheme, backend, expected in (
+            (CompressedTensorsW4A16Mxfp4MoE(), MoeRunnerBackend.MARLIN, True),
+            (CompressedTensorsW4A16Nvfp4MoE(), MoeRunnerBackend.MARLIN, False),
+            (
+                _get_scheme("moe", _make_config("fp8"), SM90),
+                MoeRunnerBackend.TRITON,
+                False,
+            ),
+        ):
+            with self.subTest(scheme=type(scheme).__name__):
+                scheme.create_moe_runner = mock.Mock()
+                method.create_moe_runner(SimpleNamespace(scheme=scheme), None)
+                self.assertEqual(
+                    _fuses_routed_scaling_factor_in_topk(method, backend),
+                    expected,
+                )
 
     def _use_flashinfer(
         self, backend, is_blackwell=True, dtype=torch.bfloat16, cudnn_version=92301
