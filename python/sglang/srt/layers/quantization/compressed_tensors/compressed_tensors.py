@@ -1042,10 +1042,10 @@ class CompressedTensorsConfig(QuantizationConfig):
                     return NPUCompressedTensorsW4A16Int4DynamicMoE(self)
         elif self._is_mxfp4_linear(weight_quant):
             if input_quant is not None:
-                # MXFP4 has no FP4-activation MoE kernel in tree; the Marlin
-                # path is weight-only and the input global scales are dropped.
+                # This split-expert scheme is weight-only; checkpoint activation
+                # scales are registered for loading and then dropped.
                 logger.warning_once(
-                    "MXFP4 w4a4 MoE is served weight-only via FP4 Marlin. "
+                    "MXFP4 w4a4 MoE is served weight-only. "
                     "Activation quantization is ignored."
                 )
             logger.info_once("Using CompressedTensorsW4A16Mxfp4MoE")

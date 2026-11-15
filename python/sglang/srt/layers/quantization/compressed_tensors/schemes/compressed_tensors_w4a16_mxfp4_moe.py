@@ -8,11 +8,17 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend, MoeRunnerConfig
+from sglang.srt.layers.moe import (
+    MoeRunner,
+    MoeRunnerBackend,
+    MoeRunnerConfig,
+    get_moe_runner_backend,
+)
 from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsMoEScheme,
 )
 from sglang.srt.layers.utils.common import set_weight_attrs
+from sglang.srt.runtime_context import get_exec, get_platform
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +34,7 @@ if TYPE_CHECKING:
 
 
 class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
-    """Weight-only MXFP4 MoE via the FP4 Marlin runner: fp4 experts, bf16
+    """Weight-only MXFP4 MoE via Marlin or FlashInfer SM90: fp4 experts, bf16
     activations.
 
     Serves a compressed-tensors ``mxfp4-pack-quantized`` checkpoint whose experts
@@ -38,7 +44,7 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
     split-expert checkpoint dies on ``KeyError: ...experts.w2_weight_packed``.
 
     Serves mxfp4a16 (no ``input_activations``) and mxfp4 w4a4, whose activation
-    quantization is dropped: the Marlin MoE kernel is weight-only. A w4a4
+    quantization is dropped: both runners use BF16 activations. A w4a4
     checkpoint still ships the input global scales, and the split-expert loader
     raises KeyError on a tensor with no registered destination, so they must be
     registered first and only then dropped.
@@ -48,13 +54,13 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
     runner. That also means the compressed-tensors reciprocal convention (CT
     stores 1/scale where Marlin wants the scale) does not arise here.
 
-    w13 stays in the checkpoint's native [w1; w3] order, which is what
-    silu_and_mul in fused_marlin_moe.py expects. _load_w13 reads
+    The loader stages w13 in the checkpoint's native [w1; w3] order.
+    Marlin consumes this order; FlashInfer swaps halves after loading. _load_w13 reads
     load_up_proj_weight_first off layer.quant_method rather than off the scheme,
     so that order comes from the flag's default and must not be overridden here.
     """
 
-    # MXFP4 Marlin combines already-weighted routes without an output scale.
+    # Both runners combine already-weighted routes without an output scale.
     fuse_routed_scaling_factor_in_topk = True
 
     def __init__(self, has_input_global_scale: bool = False):
@@ -161,7 +167,37 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):
         self.moe_runner_config = moe_runner_config
-        self.runner = MoeRunner(MoeRunnerBackend.MARLIN, moe_runner_config)
+        backend = MoeRunnerBackend.MARLIN
+        if get_moe_runner_backend().is_flashinfer_mxfp4():
+            if not get_platform().is_sm90:
+                raise ValueError("Split-expert FlashInfer MXFP4 MoE requires SM90.")
+            if get_exec().moe.flashinfer_mxfp4_moe_precision == "fp8":
+                raise ValueError(
+                    "Split-expert FlashInfer MXFP4 MoE supports W4A16 only."
+                )
+            if (
+                layer.params_dtype != torch.bfloat16
+                or moe_runner_config.activation != "silu"
+                or not moe_runner_config.is_gated
+                or moe_runner_config.apply_router_weight_on_input
+                or moe_runner_config.no_combine
+            ):
+                raise ValueError(
+                    "FlashInfer MXFP4 W4A16 requires BF16 gated SiLU experts "
+                    "with output routing weights and combine enabled."
+                )
+            if (
+                layer.hidden_size % 128 != 0
+                or layer.intermediate_size_per_partition % 128 != 0
+            ):
+                raise ValueError(
+                    "FlashInfer MXFP4 W4A16 requires dimensions aligned to 128."
+                )
+            # Register the fused function before MoeRunner resolves it.
+            import sglang.srt.layers.moe.moe_runner.flashinfer_cutlass  # noqa: F401
+
+            backend = MoeRunnerBackend.FLASHINFER_MXFP4
+        self.runner = MoeRunner(backend, moe_runner_config)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         from sglang.srt.layers.quantization.marlin_utils_fp4 import (
@@ -172,6 +208,10 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
         if self.has_input_global_scale:
             delattr(layer, "w13_input_global_scale")
             delattr(layer, "w2_input_global_scale")
+
+        if self.runner.runner_backend.is_flashinfer_mxfp4():
+            self._process_weights_for_flashinfer(layer)
+            return
 
         # prepare_moe_mxfp4_layer_for_marlin reads `w13/w2_weight`;
         # compressed-tensors uses the `_packed` names.
@@ -207,11 +247,67 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
 
         prepare_moe_mxfp4_layer_for_marlin(layer)
 
+    def _process_weights_for_flashinfer(self, layer: torch.nn.Module) -> None:
+        from flashinfer.fused_moe import (
+            interleave_moe_scales_for_sm90_mixed_gemm,
+            interleave_moe_weights_for_sm90_mixed_gemm,
+        )
+
+        from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
+            materialize_swiglu_params_for_cutlass,
+        )
+
+        # Keep the checkpoint loader's [gate; up] order; CUTLASS expects [up; gate].
+        for name in ("w13_weight_packed", "w13_weight_scale"):
+            gate, up = getattr(layer, name).data.chunk(2, dim=1)
+            setattr(
+                layer, name, torch.nn.Parameter(torch.cat((up, gate), dim=1), False)
+            )
+        for prefix in ("w13", "w2"):
+            packed_name = f"{prefix}_weight_packed"
+            weight = interleave_moe_weights_for_sm90_mixed_gemm(
+                getattr(layer, packed_name).data, "fp4"
+            )
+            scale = interleave_moe_scales_for_sm90_mixed_gemm(
+                getattr(layer, f"{prefix}_weight_scale").data,
+                group_size=self.group_size,
+            )
+            setattr(layer, f"{prefix}_weight", torch.nn.Parameter(weight, False))
+            setattr(layer, f"{prefix}_weight_scale", torch.nn.Parameter(scale, False))
+            delattr(layer, packed_name)
+        self._swiglu_params = materialize_swiglu_params_for_cutlass(
+            self.moe_runner_config,
+            layer.w13_weight.shape[0],
+            layer.w13_weight.device,
+        )
+
     def apply_weights(
         self,
         layer: torch.nn.Module,
         dispatch_output: StandardDispatchOutput,
     ) -> CombineInput:
+        if self.runner.runner_backend.is_flashinfer_mxfp4():
+            from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
+                FlashInferCutlassMxfp4MoeQuantInfo,
+            )
+
+            alpha, beta, limit = self._swiglu_params
+            return self.runner.run(
+                dispatch_output,
+                FlashInferCutlassMxfp4MoeQuantInfo(
+                    w13_weight=layer.w13_weight,
+                    w2_weight=layer.w2_weight,
+                    w13_weight_scale=layer.w13_weight_scale,
+                    w2_weight_scale=layer.w2_weight_scale,
+                    swiglu_alpha=alpha,
+                    swiglu_beta=beta,
+                    swiglu_limit=limit,
+                    use_swiglu_step=(
+                        self.moe_runner_config.gemm1_clamp_limit is not None
+                        and self.moe_runner_config.gemm1_alpha is None
+                    ),
+                ),
+            )
         from sglang.srt.layers.quantization.mxfp4_marlin_moe import (
             build_marlin_moe_quant_info,
         )
