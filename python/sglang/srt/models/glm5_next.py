@@ -645,6 +645,7 @@ class Glm5NextLinearAttention(nn.Module):
         if quant_config is None:
             return True
         if quant_config.get_name() not in {
+            "compressed_tensors",
             "fp8",
             "mxfp8",
             "modelopt_fp8",

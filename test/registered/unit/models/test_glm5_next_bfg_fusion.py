@@ -10,6 +10,7 @@ from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.models import glm5_next
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -76,7 +77,49 @@ def quark_mxfp4_config(excluded):
     return quant
 
 
-class TestGlm5NextBfgFusion(unittest.TestCase):
+def compressed_tensors_config(excluded):
+    from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
+        CompressedTensorsConfig,
+    )
+
+    model = glm5_next.Glm5NextForConditionalGeneration
+    quant = CompressedTensorsConfig.from_config(
+        {
+            "quant_method": "compressed-tensors",
+            "format": "mixed-precision",
+            "config_groups": {
+                "default_fp8": {
+                    "format": "float-quantized",
+                    "targets": ["Linear"],
+                    "weights": {
+                        "num_bits": 8,
+                        "type": "float",
+                        "symmetric": True,
+                        "strategy": "block",
+                        "block_structure": [128, 128],
+                        "dynamic": False,
+                    },
+                    "input_activations": {
+                        "num_bits": 8,
+                        "type": "float",
+                        "symmetric": True,
+                        "strategy": "group",
+                        "group_size": 128,
+                        "dynamic": True,
+                    },
+                },
+            },
+            "ignore": [
+                f"model.language_model.layers.0.self_attn.{name}" for name in excluded
+            ],
+            "packed_modules_mapping": dict(model.packed_modules_mapping),
+        }
+    )
+    quant.apply_weight_name_mapper(model.hf_to_sglang_mapper)
+    return quant
+
+
+class TestGlm5NextBfgFusion(CustomTestCase):
     def setUp(self):
         self.addCleanup(torch.set_default_dtype, torch.get_default_dtype())
         torch.set_default_dtype(torch.float32)
@@ -107,12 +150,13 @@ class TestGlm5NextBfgFusion(unittest.TestCase):
         )
         weights = {name: torch.randn(shape) for name, shape in shapes.items()}
         x = torch.randn(7, hidden)
-        for ignored, expected_route in (
-            (QKV + BFG, (True, False)),
-            (BFG, (False, True)),
-            ((), (False, False)),
+        for ignored, expected_route, factory in (
+            (QKV + BFG, (True, False), MockFp8Config),
+            (BFG, (False, True), MockFp8Config),
+            ((), (False, False), MockFp8Config),
+            (QKV + BFG + ("o_proj",), (True, False), compressed_tensors_config),
         ):
-            for attn_tp, rank in ((1, 0), (2, 0), (2, 1)):
+            for attn_tp, rank in ((1, 0), (2, 0), (2, 1), (4, 3)):
                 with (
                     self.subTest(route=expected_route, attn_tp=attn_tp, rank=rank),
                     get_parallel().override(
@@ -127,7 +171,7 @@ class TestGlm5NextBfgFusion(unittest.TestCase):
                         moe_tp_size=4,
                     ),
                 ):
-                    quant = MockFp8Config(ignored)
+                    quant = factory(ignored)
                     attention = glm5_next.Glm5NextLinearAttention(
                         layer_idx=0,
                         hidden_size=hidden,
@@ -198,6 +242,32 @@ class TestGlm5NextBfgFusion(unittest.TestCase):
                             quant, PREFIX, packed, "fused_fg_b_proj"
                         )
                     )
+
+    def test_compressed_tensors_fuses_only_unquantized_projections(self):
+        with patch("torch.cuda.get_device_capability", return_value=(9, 0)):
+            for quantized, full, bfg in (
+                (None, True, True),
+                ("k_proj", False, True),
+                ("g_a_proj", False, False),
+            ):
+                quant = compressed_tensors_config(
+                    [name for name in QKV + BFG if name != quantized]
+                )
+                with self.subTest(quantized=quantized):
+                    self.assertEqual(
+                        glm5_next.Glm5NextLinearAttention._can_fuse_proj(
+                            quant, PREFIX, "fused_qkvbfg_a_proj", "fused_fg_b_proj"
+                        ),
+                        full,
+                    )
+                    self.assertEqual(
+                        glm5_next.Glm5NextLinearAttention._can_fuse_proj(
+                            quant, PREFIX, "fused_bfg_a_proj", "fused_fg_b_proj"
+                        ),
+                        bfg,
+                    )
+                    # A non-ignored output projection must remain quantized.
+                    self.assertFalse(quant.is_linear_unquantized(f"{PREFIX}.o_proj"))
 
     def test_quark_fuses_only_projections_the_checkpoint_keeps_in_bf16(self):
         for packed in ("fused_qkvbfg_a_proj", "fused_bfg_a_proj"):
