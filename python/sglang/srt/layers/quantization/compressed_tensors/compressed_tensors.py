@@ -1045,8 +1045,9 @@ class CompressedTensorsConfig(QuantizationConfig):
                 # This split-expert scheme is weight-only; checkpoint activation
                 # scales are registered for loading and then dropped.
                 logger.warning_once(
-                    "MXFP4 w4a4 MoE is served weight-only. "
-                    "Activation quantization is ignored."
+                    "MXFP4 MoE loads weight-only checkpoint tensors; checkpoint "
+                    "activation quantization is ignored. Runtime activation "
+                    "precision is selected by the MoE backend."
                 )
             logger.info_once("Using CompressedTensorsW4A16Mxfp4MoE")
             return CompressedTensorsW4A16Mxfp4MoE(

@@ -411,54 +411,89 @@ class TestWeightOnlyFp4BackendSelection(CustomTestCase):
                 )
 
     def test_mxfp4_flashinfer_layout_and_activation(self):
+        from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
+            FlashInferCutlassMxfp4MoeQuantInfo,
+        )
         from sglang.srt.layers.moe.utils import MoeRunnerBackend
         from sglang.srt.runtime_context import get_context, get_flags
 
-        module_name = CompressedTensorsW4A16Mxfp4MoE.__module__
-        scheme = CompressedTensorsW4A16Mxfp4MoE()
-        layer = torch.nn.Module()
-        config = MoeRunnerConfig(swiglu_limit=10.0)
-        layer.moe_runner_config = config
-        scheme.create_weights(layer, 2, 128, 128, torch.bfloat16)
-        layer.w13_weight_packed.data[:, :128].fill_(1)
-        layer.w13_weight_packed.data[:, 128:].fill_(2)
-        layer.w13_weight_scale.data[:, :128].fill_(120)
-        layer.w13_weight_scale.data[:, 128:].fill_(121)
-        layer.w2_weight_packed.data.fill_(3)
-        layer.w2_weight_scale.data.fill_(122)
-        runner = SimpleNamespace(
-            runner_backend=MoeRunnerBackend.FLASHINFER_MXFP4, run=mock.Mock()
-        )
-        helpers = SimpleNamespace(
-            interleave_moe_weights_for_sm90_mixed_gemm=lambda x, _: x.clone(),
-            interleave_moe_scales_for_sm90_mixed_gemm=lambda x, **_: x.clone(),
-        )
-        with (
-            get_context().override_server_args(moe_runner_backend="flashinfer_mxfp4"),
-            get_flags().moe.override(runner_backend=MoeRunnerBackend.FLASHINFER_MXFP4),
-            override_platform(is_sm90=True),
-            mock.patch(f"{module_name}.MoeRunner", return_value=runner) as make_runner,
-            mock.patch.dict(sys.modules, {"flashinfer.fused_moe": helpers}),
-        ):
-            scheme.create_moe_runner(layer, config)
-            scheme.process_weights_after_loading(layer)
-            scheme.apply_weights(layer, mock.sentinel.dispatch)
+        for use_humming in (False, True):
+            with self.subTest(humming=use_humming):
+                module_name = CompressedTensorsW4A16Mxfp4MoE.__module__
+                scheme = CompressedTensorsW4A16Mxfp4MoE()
+                layer = torch.nn.Module()
+                config = MoeRunnerConfig(swiglu_limit=10.0)
+                layer.moe_runner_config = config
+                scheme.create_weights(layer, 17, 128, 128, torch.bfloat16)
+                layer.w13_weight_packed.data[:, :128].fill_(1)
+                layer.w13_weight_packed.data[:, 128:].fill_(2)
+                layer.w13_weight_scale.data[:, :128].fill_(120)
+                layer.w13_weight_scale.data[:, 128:].fill_(121)
+                layer.w2_weight_packed.data.fill_(3)
+                layer.w2_weight_scale.data.fill_(122)
+                runner = SimpleNamespace(
+                    runner_backend=MoeRunnerBackend.FLASHINFER_MXFP4, run=mock.Mock()
+                )
+                helpers = SimpleNamespace(
+                    interleave_moe_weights_for_sm90_mixed_gemm=lambda x, _: x.clone(),
+                    interleave_moe_scales_for_sm90_mixed_gemm=lambda x, **_: x.clone(),
+                    preprocess_moe_weights_for_sm90_mixed_gemm_humming=lambda w, s: (
+                        w.clone(),
+                        s.clone(),
+                        torch.full((w.shape[0],), 2.0),
+                    ),
+                )
+                with (
+                    get_context().override_server_args(
+                        moe_runner_backend="flashinfer_mxfp4",
+                        flashinfer_mxfp4_moe_precision="fp8" if use_humming else "bf16",
+                    ),
+                    get_flags().moe.override(
+                        runner_backend=MoeRunnerBackend.FLASHINFER_MXFP4
+                    ),
+                    override_platform(is_sm90=True),
+                    mock.patch(
+                        f"{module_name}.MoeRunner", return_value=runner
+                    ) as make_runner,
+                    mock.patch.dict(sys.modules, {"flashinfer.fused_moe": helpers}),
+                ):
+                    scheme.create_moe_runner(layer, config)
+                    scheme.process_weights_after_loading(layer)
+                    scheme.apply_weights(layer, mock.sentinel.dispatch)
 
-        make_runner.assert_called_once_with(MoeRunnerBackend.FLASHINFER_MXFP4, config)
-        self.assertTrue(torch.all(layer.w13_weight[:, :128] == 2))
-        self.assertTrue(torch.all(layer.w13_weight[:, 128:] == 1))
-        self.assertTrue(torch.all(layer.w13_weight_scale[:, :128] == 121))
-        self.assertTrue(torch.all(layer.w13_weight_scale[:, 128:] == 120))
-        self.assertTrue(torch.all(layer.w2_weight == 3))
-        self.assertTrue(torch.all(layer.w2_weight_scale == 122))
-        self.assertFalse(hasattr(layer, "w13_weight_packed"))
-        self.assertFalse(hasattr(layer, "w2_weight_packed"))
-        dispatch, quant_info = runner.run.call_args.args
-        self.assertIs(dispatch, mock.sentinel.dispatch)
-        self.assertTrue(torch.all(quant_info.swiglu_alpha == 1.0))
-        self.assertTrue(torch.all(quant_info.swiglu_beta == 0.0))
-        self.assertTrue(torch.all(quant_info.swiglu_limit == 10.0))
-        self.assertFalse(quant_info.use_swiglu_step)
+                make_runner.assert_called_once_with(
+                    MoeRunnerBackend.FLASHINFER_MXFP4, config
+                )
+                self.assertEqual(layer.w13_weight.shape[0], 17)
+                self.assertEqual(layer.w2_weight.shape[0], 17)
+                self.assertTrue(torch.all(layer.w13_weight[:, :128] == 2))
+                self.assertTrue(torch.all(layer.w13_weight[:, 128:] == 1))
+                self.assertTrue(torch.all(layer.w13_weight_scale[:, :128] == 121))
+                self.assertTrue(torch.all(layer.w13_weight_scale[:, 128:] == 120))
+                self.assertTrue(torch.all(layer.w2_weight == 3))
+                self.assertTrue(torch.all(layer.w2_weight_scale == 122))
+                self.assertFalse(hasattr(layer, "w13_weight_packed"))
+                self.assertFalse(hasattr(layer, "w2_weight_packed"))
+                dispatch, quant_info = runner.run.call_args.args
+                self.assertIsInstance(quant_info, FlashInferCutlassMxfp4MoeQuantInfo)
+                self.assertIs(dispatch, mock.sentinel.dispatch)
+                self.assertTrue(torch.all(quant_info.swiglu_alpha == 1.0))
+                self.assertTrue(torch.all(quant_info.swiglu_beta == 0.0))
+                self.assertTrue(torch.all(quant_info.swiglu_limit == 10.0))
+                self.assertFalse(quant_info.use_swiglu_step)
+
+                if use_humming:
+                    self.assertTrue(
+                        torch.all(quant_info.w13_humming_residual_scale == 128.0)
+                    )
+                    self.assertTrue(
+                        torch.all(quant_info.w2_humming_residual_scale == 128.0)
+                    )
+                    self.assertEqual(quant_info.humming_fc2_act_scale.item(), 1.0)
+                else:
+                    self.assertIsNone(quant_info.w13_humming_residual_scale)
+                    self.assertIsNone(quant_info.w2_humming_residual_scale)
+                    self.assertIsNone(quant_info.humming_fc2_act_scale)
 
     def _use_flashinfer(
         self, backend, is_blackwell=True, dtype=torch.bfloat16, cudnn_version=92301

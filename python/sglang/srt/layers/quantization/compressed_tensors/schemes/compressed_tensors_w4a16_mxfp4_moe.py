@@ -14,7 +14,7 @@ from sglang.srt.layers.moe import (
     MoeRunnerConfig,
     get_moe_runner_backend,
 )
-from sglang.srt.layers.quantization.compressed_tensors.schemes import (
+from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_scheme import (
     CompressedTensorsMoEScheme,
 )
 from sglang.srt.layers.utils.common import set_weight_attrs
@@ -34,8 +34,10 @@ if TYPE_CHECKING:
 
 
 class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
-    """Weight-only MXFP4 MoE via Marlin or FlashInfer SM90: fp4 experts, bf16
-    activations.
+    """Split-expert MXFP4 MoE with BF16 activations by default.
+
+    FlashInfer SM90 optionally quantizes activations to FP8 at runtime using
+    Humming; the checkpoint loading contract remains unchanged.
 
     Serves a compressed-tensors ``mxfp4-pack-quantized`` checkpoint whose experts
     are stored **split per expert** (``experts.{e}.{gate,up,down}_proj.*``), which
@@ -44,10 +46,9 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
     split-expert checkpoint dies on ``KeyError: ...experts.w2_weight_packed``.
 
     Serves mxfp4a16 (no ``input_activations``) and mxfp4 w4a4, whose activation
-    quantization is dropped: both runners use BF16 activations. A w4a4
-    checkpoint still ships the input global scales, and the split-expert loader
-    raises KeyError on a tensor with no registered destination, so they must be
-    registered first and only then dropped.
+    quantization is dropped; runtime activation precision comes from the runner.
+    A w4a4 checkpoint still ships input global scales. Register them for the
+    split-expert loader, then drop them after loading.
 
     Unlike NVFP4 there is no ``weight_global_scale``: MXFP4's E8M0 scales are
     absolute powers of two, so no outer scale is stored and none is passed to the
@@ -55,17 +56,19 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
     stores 1/scale where Marlin wants the scale) does not arise here.
 
     The loader stages w13 in the checkpoint's native [w1; w3] order.
-    Marlin consumes this order; FlashInfer swaps halves after loading. _load_w13 reads
-    load_up_proj_weight_first off layer.quant_method rather than off the scheme,
-    so that order comes from the flag's default and must not be overridden here.
+    Marlin consumes this order; FlashInfer swaps halves after loading.
+    _load_w13 reads load_up_proj_weight_first off layer.quant_method rather
+    than off the scheme, so that order comes from the flag's default and
+    must not be overridden here.
     """
 
     # Both runners combine already-weighted routes without an output scale.
     fuse_routed_scaling_factor_in_topk = True
 
     def __init__(self, has_input_global_scale: bool = False):
-        # True for a w4a4 checkpoint being served weight-only.
+        # Whether FP4 activation scales must be loaded for checkpoint compatibility.
         self.has_input_global_scale = has_input_global_scale
+        self._use_sm90_humming = False
         self.group_size = MXFP4_GROUP_SIZE
 
     @classmethod
@@ -171,10 +174,9 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
         if get_moe_runner_backend().is_flashinfer_mxfp4():
             if not get_platform().is_sm90:
                 raise ValueError("Split-expert FlashInfer MXFP4 MoE requires SM90.")
-            if get_exec().moe.flashinfer_mxfp4_moe_precision == "fp8":
-                raise ValueError(
-                    "Split-expert FlashInfer MXFP4 MoE supports W4A16 only."
-                )
+            self._use_sm90_humming = (
+                get_exec().moe.flashinfer_mxfp4_moe_precision == "fp8"
+            )
             if (
                 layer.params_dtype != torch.bfloat16
                 or moe_runner_config.activation != "silu"
@@ -183,19 +185,21 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
                 or moe_runner_config.no_combine
             ):
                 raise ValueError(
-                    "FlashInfer MXFP4 W4A16 requires BF16 gated SiLU experts "
+                    "FlashInfer MXFP4 requires BF16 input, gated SiLU experts "
                     "with output routing weights and combine enabled."
                 )
             if (
                 layer.hidden_size % 128 != 0
                 or layer.intermediate_size_per_partition % 128 != 0
             ):
-                raise ValueError(
-                    "FlashInfer MXFP4 W4A16 requires dimensions aligned to 128."
-                )
+                raise ValueError("FlashInfer MXFP4 requires dimensions aligned to 128.")
             # Register the fused function before MoeRunner resolves it.
             import sglang.srt.layers.moe.moe_runner.flashinfer_cutlass  # noqa: F401
 
+            logger.info_once(
+                "Using FlashInfer SM90 MXFP4 MoE (%s).",
+                "W4A8" if self._use_sm90_humming else "W4A16",
+            )
             backend = MoeRunnerBackend.FLASHINFER_MXFP4
         self.runner = MoeRunner(backend, moe_runner_config)
 
@@ -204,7 +208,7 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
             prepare_moe_mxfp4_layer_for_marlin,
         )
 
-        # The activation scales are meaningless for a weight-only kernel.
+        # Checkpoint FP4 activation scales are unused by both runtime paths.
         if self.has_input_global_scale:
             delattr(layer, "w13_input_global_scale")
             delattr(layer, "w2_input_global_scale")
@@ -265,16 +269,43 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
             )
         for prefix in ("w13", "w2"):
             packed_name = f"{prefix}_weight_packed"
-            weight = interleave_moe_weights_for_sm90_mixed_gemm(
-                getattr(layer, packed_name).data, "fp4"
-            )
-            scale = interleave_moe_scales_for_sm90_mixed_gemm(
-                getattr(layer, f"{prefix}_weight_scale").data,
-                group_size=self.group_size,
-            )
+            packed = getattr(layer, packed_name).data
+            raw_scale = getattr(layer, f"{prefix}_weight_scale").data
+            if self._use_sm90_humming:
+                from flashinfer.fused_moe import (
+                    preprocess_moe_weights_for_sm90_mixed_gemm_humming,
+                )
+
+                # The transform is independent per expert. Bound FlashInfer's
+                # integer scratch instead of materializing it for all experts.
+                chunks = [
+                    preprocess_moe_weights_for_sm90_mixed_gemm_humming(w, sf)
+                    for w, sf in zip(packed.split(16), raw_scale.split(16))
+                ]
+                weight, scale, residual = (
+                    torch.cat(parts, dim=0) for parts in zip(*chunks)
+                )
+                del chunks
+                # Match Mxfp4MoEMethod: the epilogue applies the FP4-to-FP8
+                # exponent-bias compensation, in local expert order.
+                setattr(
+                    layer,
+                    f"{prefix}_humming_residual_scale",
+                    torch.nn.Parameter((residual * 64.0).contiguous(), False),
+                )
+            else:
+                weight = interleave_moe_weights_for_sm90_mixed_gemm(packed, "fp4")
+                scale = interleave_moe_scales_for_sm90_mixed_gemm(
+                    raw_scale, group_size=self.group_size
+                )
             setattr(layer, f"{prefix}_weight", torch.nn.Parameter(weight, False))
             setattr(layer, f"{prefix}_weight_scale", torch.nn.Parameter(scale, False))
             delattr(layer, packed_name)
+        if self._use_sm90_humming:
+            layer.humming_fc2_act_scale = torch.nn.Parameter(
+                torch.ones((), dtype=torch.float32, device=layer.w2_weight.device),
+                False,
+            )
         self._swiglu_params = materialize_swiglu_params_for_cutlass(
             self.moe_runner_config,
             layer.w13_weight.shape[0],
@@ -299,6 +330,13 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
                     w2_weight=layer.w2_weight,
                     w13_weight_scale=layer.w13_weight_scale,
                     w2_weight_scale=layer.w2_weight_scale,
+                    w13_humming_residual_scale=getattr(
+                        layer, "w13_humming_residual_scale", None
+                    ),
+                    w2_humming_residual_scale=getattr(
+                        layer, "w2_humming_residual_scale", None
+                    ),
+                    humming_fc2_act_scale=getattr(layer, "humming_fc2_act_scale", None),
                     swiglu_alpha=alpha,
                     swiglu_beta=beta,
                     swiglu_limit=limit,
