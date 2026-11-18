@@ -11,7 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""SM90 FP8 Mega-MoE forward path and expert-weight prep."""
+"""SM90 MegaMoE forward paths and expert-weight preparation."""
 
 from __future__ import annotations
 
@@ -25,13 +25,15 @@ if TYPE_CHECKING:
     from deep_gemm import SymmBuffer
 
 
-def is_sm90_fp8_mega_moe_available(experts) -> bool:
+def is_sm90_mega_moe_available(experts) -> bool:
     if _device_sm != 90:
         return False
     try:
         import deep_gemm
     except ImportError:
         return False
+    if getattr(experts, "_mega_moe_sm90_mxfp4_weights", False):
+        return callable(getattr(deep_gemm, "fp8_mxfp4_mega_moe", None))
     return (
         hasattr(deep_gemm, "fp8_mega_moe")
         and hasattr(deep_gemm, "mega_moe_pre_dispatch_sm90")
@@ -71,12 +73,14 @@ def run_sm90_mega_routed(
         dtype=torch.bfloat16,
         device=hidden_states.device,
     )
-    deep_gemm.fp8_mega_moe(
+    mxfp4 = getattr(experts, "_mega_moe_sm90_mxfp4_weights", False)
+    run = deep_gemm.fp8_mxfp4_mega_moe if mxfp4 else deep_gemm.fp8_mega_moe
+    run(
         y,
         experts.mega_l1_weights,
         experts.mega_l2_weights,
         buf,
-        recipe=(128, 128, 128),
+        recipe=(1, 1, 32) if mxfp4 else (128, 128, 128),
         activation="swiglu",
         activation_clamp=activation_clamp,
         fast_math=True,
@@ -84,6 +88,42 @@ def run_sm90_mega_routed(
     y = y[:num_tokens]
 
     return y
+
+
+def build_sm90_mxfp4_mega_moe_experts_weights(experts) -> None:
+    """Prepare tiled MXFP4 experts without retaining dense weights."""
+    if getattr(experts, "_mega_moe_weights_built", False):
+        return
+    from deep_gemm import transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90
+
+    # The transform is independent per expert. Bound its temporary integer
+    # tensors rather than preprocessing every local expert at once.
+    chunks = [
+        transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90(
+            (w13, sf13), (w2, sf2), layout="tiled"
+        )
+        for w13, sf13, w2, sf2 in zip(
+            experts.w13_weight_packed.data.split(16),
+            experts.w13_weight_scale.data.split(16),
+            experts.w2_weight_packed.data.split(16),
+            experts.w2_weight_scale.data.split(16),
+        )
+    ]
+    for projection, prefix in enumerate(("w13", "w2")):
+        weights = []
+        for component, suffix in enumerate(
+            ("weight", "weight_scale", "weight_scale_2")
+        ):
+            tensor = torch.cat([chunk[projection][component] for chunk in chunks])
+            parameter = torch.nn.Parameter(tensor, requires_grad=False)
+            setattr(experts, f"{prefix}_{suffix}", parameter)
+            weights.append(parameter)
+        setattr(experts, f"mega_l{projection + 1}_weights", tuple(weights))
+        delattr(experts, f"{prefix}_weight_packed")
+    experts._mega_moe_sm90_mxfp4_weights = True
+    # Preprocessed weights have no standard-dispatch fallback.
+    experts._mega_moe_weights_localized = True
+    experts._mega_moe_weights_built = True
 
 
 def _interleave_l1_weight_only(weight: torch.Tensor, gran: int = 8) -> torch.Tensor:

@@ -29,7 +29,7 @@ from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
 from sglang.srt.layers.moe.mega_gate import run_mega_gate, should_use_mega_gate
 from sglang.srt.layers.moe.mega_moe_sm90 import (
-    is_sm90_fp8_mega_moe_available,
+    is_sm90_mega_moe_available,
     run_sm90_mega_routed,
 )
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
@@ -57,6 +57,8 @@ def _use_amd_flydsl_mega_moe() -> bool:
 
 
 def _mega_moe_mma_type(experts) -> str:
+    if getattr(experts, "_mega_moe_sm90_mxfp4_weights", False):
+        return "fp8xfp4"
     if experts._mega_moe_nvfp4:
         return "nvfp4xnvfp4"
     # Per layer: a draft may differ from the target (draft_model_build_scope).
@@ -141,6 +143,7 @@ def _get_mega_moe_symm_buffer(
     *,
     mma_type: str,
     activation: str = "swiglu",
+    sm90_fused: bool = False,
 ) -> SymmBuffer:
     import deep_gemm
 
@@ -156,20 +159,34 @@ def _get_mega_moe_symm_buffer(
             activation,
             num_shared_experts,
             deep_gemm.get_num_sms(),
+            sm90_fused,
         )
         buf = _MEGA_MOE_SYMM_BUFFER.get(key)
         if buf is None:
-            buf = deep_gemm.get_symm_buffer_for_mega_moe(
-                group,
-                num_experts,
-                num_max_tokens_per_rank,
-                num_topk,
-                hidden,
-                intermediate_hidden,
-                num_shared_experts=num_shared_experts,
-                mma_type=mma_type,
-                activation=activation,
-            )
+            if sm90_fused:
+                assert _device_sm == 90 and num_shared_experts == 0
+                buf = deep_gemm.get_symm_buffer_for_sm90_mega_moe(
+                    group,
+                    num_experts,
+                    num_max_tokens_per_rank,
+                    num_topk,
+                    hidden,
+                    intermediate_hidden,
+                    fused=True,
+                    activation=activation,
+                )
+            else:
+                buf = deep_gemm.get_symm_buffer_for_mega_moe(
+                    group,
+                    num_experts,
+                    num_max_tokens_per_rank,
+                    num_topk,
+                    hidden,
+                    intermediate_hidden,
+                    num_shared_experts=num_shared_experts,
+                    mma_type=mma_type,
+                    activation=activation,
+                )
             _MEGA_MOE_SYMM_BUFFER[key] = buf
     return buf
 
@@ -178,7 +195,7 @@ def is_mega_moe_experts_ready(experts) -> bool:
     if not experts._mega_moe_weights_built:
         return False
     if _device_sm == 90:
-        return is_sm90_fp8_mega_moe_available(experts)
+        return is_sm90_mega_moe_available(experts)
     # The SM100 mega kernels exist for compute capability 10.x only.
     return _device_sm // 10 == 10
 
@@ -304,6 +321,7 @@ def _mega_moe_buffer(moe: DeepseekV2MoE):
             0 if moe.mega_shared_l1_weights is None else moe.n_shared_experts
         ),
         mma_type=_mega_moe_mma_type(moe.experts),
+        sm90_fused=getattr(moe.experts, "_mega_moe_sm90_mxfp4_weights", False),
     )
 
 
@@ -546,6 +564,7 @@ def run_mega_routed_experts(
             num_shared_experts=num_shared_experts,
             mma_type=mma_type,
             activation=activation,
+            sm90_fused=getattr(experts, "_mega_moe_sm90_mxfp4_weights", False),
         )
 
     if routing_in_buffer:

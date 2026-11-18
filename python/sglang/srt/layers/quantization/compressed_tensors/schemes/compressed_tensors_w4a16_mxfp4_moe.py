@@ -12,6 +12,7 @@ from sglang.srt.layers.moe import (
     MoeRunner,
     MoeRunnerBackend,
     MoeRunnerConfig,
+    get_moe_a2a_backend,
     get_moe_runner_backend,
 )
 from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_scheme import (
@@ -36,8 +37,8 @@ if TYPE_CHECKING:
 class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
     """Split-expert MXFP4 MoE with BF16 activations by default.
 
-    FlashInfer SM90 optionally quantizes activations to FP8 at runtime using
-    Humming; the checkpoint loading contract remains unchanged.
+    FlashInfer SM90 and DeepGEMM SM90 MegaMoE optionally quantize activations
+    to FP8 at runtime; the checkpoint loading contract remains unchanged.
 
     Serves a compressed-tensors ``mxfp4-pack-quantized`` checkpoint whose experts
     are stored **split per expert** (``experts.{e}.{gate,up,down}_proj.*``), which
@@ -69,6 +70,7 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
         # Whether FP4 activation scales must be loaded for checkpoint compatibility.
         self.has_input_global_scale = has_input_global_scale
         self._use_sm90_humming = False
+        self._use_sm90_megamoe = False
         self.group_size = MXFP4_GROUP_SIZE
 
     @classmethod
@@ -170,6 +172,52 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):
         self.moe_runner_config = moe_runner_config
+        self._use_sm90_megamoe = get_moe_runner_backend().is_deep_gemm()
+        if self._use_sm90_megamoe:
+            runtime = get_exec().moe
+            if not (
+                get_platform().is_sm90
+                and get_moe_a2a_backend().is_megamoe()
+                and layer.moe_tp_size == 1
+                and layer.params_dtype == torch.bfloat16
+                and moe_runner_config.activation == "silu"
+                and moe_runner_config.is_gated
+                and not moe_runner_config.apply_router_weight_on_input
+                and not moe_runner_config.no_combine
+                and not layer.num_fused_shared_experts
+                and not runtime.enable_w4a4_mxfp4_megamoe
+            ):
+                raise ValueError(
+                    "DeepGEMM MXFP4 requires SM90, --moe-a2a-backend megamoe, "
+                    "MoE TP1, BF16 input, gated SiLU with output routing weights, "
+                    "and separate shared experts; W4A4 is not supported."
+                )
+            hidden = layer.hidden_size
+            if (
+                hidden % 512
+                or (hidden > 8192 and hidden % 1024)
+                or layer.intermediate_size_per_partition % 256
+            ):
+                raise ValueError(
+                    "SM90 MXFP4 MegaMoE requires hidden % 512 == 0 "
+                    "(hidden % 1024 == 0 above 8192) and intermediate % 256 == 0."
+                )
+            import deep_gemm
+
+            if not all(
+                callable(getattr(deep_gemm, name, None))
+                for name in (
+                    "fp8_mxfp4_mega_moe",
+                    "transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90",
+                )
+            ):
+                raise ValueError(
+                    "SM90 MXFP4 MegaMoE requires the PR #473 DeepGEMM APIs."
+                )
+            # Routing, dispatch and combine belong to the model-level MegaMoE path.
+            self.runner = None
+            logger.info_once("Using DeepGEMM SM90 MXFP4 W4A8 MegaMoE (packed experts).")
+            return
         backend = MoeRunnerBackend.MARLIN
         if get_moe_runner_backend().is_flashinfer_mxfp4():
             if not get_platform().is_sm90:
@@ -208,11 +256,18 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
             prepare_moe_mxfp4_layer_for_marlin,
         )
 
-        # Checkpoint FP4 activation scales are unused by both runtime paths.
+        # Checkpoint FP4 activation scales are unused by these runtime paths.
         if self.has_input_global_scale:
             delattr(layer, "w13_input_global_scale")
             delattr(layer, "w2_input_global_scale")
 
+        if self._use_sm90_megamoe:
+            from sglang.srt.layers.moe.mega_moe_sm90 import (
+                build_sm90_mxfp4_mega_moe_experts_weights,
+            )
+
+            build_sm90_mxfp4_mega_moe_experts_weights(layer)
+            return
         if self.runner.runner_backend.is_flashinfer_mxfp4():
             self._process_weights_for_flashinfer(layer)
             return
@@ -312,11 +367,20 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
             layer.w13_weight.device,
         )
 
+    def get_moe_runner_backend(self, layer):
+        if self._use_sm90_megamoe:
+            return MoeRunnerBackend.DEEP_GEMM
+        return super().get_moe_runner_backend(layer)
+
     def apply_weights(
         self,
         layer: torch.nn.Module,
         dispatch_output: StandardDispatchOutput,
     ) -> CombineInput:
+        if self._use_sm90_megamoe:
+            raise RuntimeError(
+                "SM90 MXFP4 MegaMoE requires the model-level forward path."
+            )
         if self.runner.runner_backend.is_flashinfer_mxfp4():
             from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
                 FlashInferCutlassMxfp4MoeQuantInfo,

@@ -38,7 +38,8 @@ def check_mega_moe_compat(server_args: ServerArgs) -> None:
         or platform.is_hip
     ):
         raise ValueError(
-            "--moe-a2a-backend megamoe needs a CUDA SM90 GPU (block-FP8 experts) "
+            "--moe-a2a-backend megamoe needs a CUDA SM90 GPU (block-FP8 or "
+            "MXFP4 experts with the SM90 W4A8 APIs) "
             "or an SM100-class GPU (MXFP4 / NVFP4 experts); it runs DeepGEMM "
             "kernels over CUDA symmetric memory. On ROCm it runs aiter MegaMoEv2."
         )
@@ -90,8 +91,17 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
         and cfg.enable_prefill_cp
         and cfg.attn_cp_size > 1
     )
-    if cp_pd_prefill or mega_moe_needs_token_budget(
-        model_arch, model_config.hf_quant_config, cfg.quantization
+    # SM90 compressed-tensors MegaMoE repacks the expert weights and cannot
+    # fall back to the standard dispatcher on oversized decode/verify batches.
+    sm90_compressed = (
+        get_platform().is_sm90 and model_config.quantization == "compressed-tensors"
+    )
+    if (
+        cp_pd_prefill
+        or sm90_compressed
+        or mega_moe_needs_token_budget(
+            model_arch, model_config.hf_quant_config, cfg.quantization
+        )
     ):
         validate_mega_moe_token_budget(server_args, model_arch)
 

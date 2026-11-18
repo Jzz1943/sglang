@@ -81,6 +81,220 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
         self.assertEqual(call.kwargs.get("mma_type"), "mxf4xmxf4")
         self.assertNotIn("use_fp8_dispatch", call.kwargs)
 
+    def test_sm90_mxfp4_buffer_does_not_reuse_legacy_fp8_buffer(self):
+        deep_gemm = self.deep_gemm
+        deep_gemm.get_symm_buffer_for_mega_moe = MagicMock(return_value=object())
+        deep_gemm.get_symm_buffer_for_sm90_mega_moe = MagicMock(return_value=object())
+        group = object()
+        kwargs = dict(
+            num_experts=8,
+            num_max_tokens_per_rank=64,
+            num_topk=2,
+            hidden=512,
+            intermediate_hidden=256,
+            mma_type="fp8xfp4",
+        )
+        with (
+            patch.dict(sys.modules, {"deep_gemm": deep_gemm}),
+            patch.object(mega_moe, "_device_sm", 90),
+        ):
+            legacy = mega_moe._get_mega_moe_symm_buffer(group, **kwargs)
+            fused = mega_moe._get_mega_moe_symm_buffer(group, **kwargs, sm90_fused=True)
+            self.assertIs(
+                fused,
+                mega_moe._get_mega_moe_symm_buffer(
+                    group,
+                    **kwargs,
+                    sm90_fused=True,
+                ),
+            )
+        self.assertIsNot(legacy, fused)
+        deep_gemm.get_symm_buffer_for_sm90_mega_moe.assert_called_once_with(
+            group,
+            8,
+            64,
+            2,
+            512,
+            256,
+            fused=True,
+            activation="swiglu",
+        )
+
+    def test_sm90_mxfp4_scheme_selects_megamoe_and_rejects_unsupported_configs(self):
+        from sglang.srt.layers.quantization.compressed_tensors.schemes import (
+            compressed_tensors_w4a16_mxfp4_moe as scheme_module,
+        )
+
+        runtime = SimpleNamespace(
+            enable_w4a4_mxfp4_megamoe=False,
+        )
+        layer = SimpleNamespace(
+            moe_tp_size=1,
+            params_dtype=torch.bfloat16,
+            num_fused_shared_experts=0,
+            hidden_size=4096,
+            intermediate_size_per_partition=2048,
+        )
+        config = SimpleNamespace(
+            activation="silu",
+            is_gated=True,
+            apply_router_weight_on_input=False,
+            no_combine=False,
+        )
+        self.deep_gemm.fp8_mxfp4_mega_moe = MagicMock()
+        self.deep_gemm.transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90 = MagicMock()
+        with (
+            patch.dict(sys.modules, {"deep_gemm": self.deep_gemm}),
+            patch.object(
+                scheme_module,
+                "get_platform",
+                return_value=SimpleNamespace(is_sm90=True),
+            ),
+            patch.object(
+                scheme_module, "get_exec", return_value=SimpleNamespace(moe=runtime)
+            ),
+            patch.object(
+                scheme_module,
+                "get_moe_runner_backend",
+                return_value=MoeRunnerBackend.DEEP_GEMM,
+            ),
+            patch.object(
+                scheme_module, "get_moe_a2a_backend", return_value=MoeA2ABackend.MEGAMOE
+            ),
+        ):
+            scheme = scheme_module.CompressedTensorsW4A16Mxfp4MoE()
+            scheme.create_moe_runner(layer, config)
+            self.assertIs(
+                scheme.get_moe_runner_backend(layer), MoeRunnerBackend.DEEP_GEMM
+            )
+            self.assertIsNone(scheme.runner)
+            with self.assertRaisesRegex(RuntimeError, "model-level"):
+                scheme.apply_weights(layer, None)
+            layer.intermediate_size_per_partition = 2176
+            with self.assertRaisesRegex(ValueError, "intermediate"):
+                scheme.create_moe_runner(layer, config)
+            layer.intermediate_size_per_partition = 2048
+            del self.deep_gemm.fp8_mxfp4_mega_moe
+            with self.assertRaisesRegex(ValueError, "PR #473"):
+                scheme.create_moe_runner(layer, config)
+
+    def test_sm90_weight_conversion_retains_packed_expert_order(self):
+        from sglang.srt.layers.moe.mega_moe_sm90 import (
+            build_sm90_mxfp4_mega_moe_experts_weights,
+        )
+
+        layer = torch.nn.Module()
+        for projection, prefix in enumerate(("w13", "w2")):
+            offset = projection * 32
+            layer.register_parameter(
+                f"{prefix}_weight_packed",
+                torch.nn.Parameter(
+                    (torch.arange(17, dtype=torch.uint8) + offset)[:, None, None],
+                    False,
+                ),
+            )
+            layer.register_parameter(
+                f"{prefix}_weight_scale",
+                torch.nn.Parameter(
+                    (torch.arange(17, dtype=torch.uint8) + 64 + offset)[:, None, None],
+                    False,
+                ),
+            )
+
+        def transform(w13, w2, *, layout):
+            self.assertEqual(layout, "tiled")
+            return tuple(
+                (
+                    w.unsqueeze(-1).view(torch.int8),
+                    sf.clone(),
+                    sf[:, 0, 0].float() + 0.5,
+                )
+                for w, sf in (w13, w2)
+            )
+
+        deep_gemm = self.deep_gemm
+        deep_gemm.transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90 = MagicMock(
+            side_effect=transform,
+        )
+        with patch.dict(sys.modules, {"deep_gemm": deep_gemm}):
+            build_sm90_mxfp4_mega_moe_experts_weights(layer)
+            build_sm90_mxfp4_mega_moe_experts_weights(layer)
+        self.assertEqual(
+            deep_gemm.transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90.call_count,
+            2,
+        )
+        for index, prefix in enumerate(("w13", "w2"), 1):
+            w, sf, secondary = getattr(layer, f"mega_l{index}_weights")
+            self.assertEqual(w.dtype, torch.int8)
+            self.assertEqual(w.ndim, 4)
+            offset = (index - 1) * 32
+            self.assertEqual(w.flatten().tolist(), list(range(offset, offset + 17)))
+            self.assertEqual(
+                sf.flatten().tolist(), list(range(offset + 64, offset + 81))
+            )
+            self.assertEqual(
+                secondary.tolist(), [i + 0.5 for i in range(offset + 64, offset + 81)]
+            )
+            self.assertIs(w, getattr(layer, f"{prefix}_weight"))
+            self.assertIs(sf, getattr(layer, f"{prefix}_weight_scale"))
+            self.assertIs(secondary, getattr(layer, f"{prefix}_weight_scale_2"))
+            self.assertFalse(hasattr(layer, f"{prefix}_weight_packed"))
+        self.assertTrue(layer._mega_moe_weights_built)
+        self.assertTrue(layer._mega_moe_weights_localized)
+
+    def test_sm90_forward_preserves_scaling_recipe_and_empty_rank_participation(self):
+        from sglang.srt.layers.moe.mega_moe_sm90 import run_sm90_mega_routed
+
+        deep_gemm = self.deep_gemm
+        deep_gemm.mega_moe_pre_dispatch_sm90 = MagicMock()
+        deep_gemm.fp8_mega_moe = MagicMock()
+        deep_gemm.fp8_mxfp4_mega_moe = MagicMock()
+        experts = SimpleNamespace(mega_l1_weights=object(), mega_l2_weights=object())
+        buf = SimpleNamespace(
+            x=object(), x_sf=object(), topk_idx=object(), topk_weights=object()
+        )
+        with patch.dict(sys.modules, {"deep_gemm": deep_gemm}):
+            for mxfp4 in (False, True):
+                experts._mega_moe_sm90_mxfp4_weights = mxfp4
+                for rows in (0, 3):
+                    with self.subTest(mxfp4=mxfp4, rows=rows):
+                        x = torch.zeros(rows, 8, dtype=torch.bfloat16)
+                        ids = torch.zeros(rows, 2, dtype=torch.int32)
+                        weights = torch.ones(rows, 2)
+                        y = run_sm90_mega_routed(
+                            experts,
+                            x,
+                            ids,
+                            weights,
+                            buf,
+                            rows,
+                            hidden_size=8,
+                            activation_clamp=10.0,
+                            routed_scaling_factor=2.5,
+                        )
+                        self.assertEqual(y.shape, x.shape)
+                        self.assertEqual(y.dtype, torch.bfloat16)
+                        prep = deep_gemm.mega_moe_pre_dispatch_sm90.call_args
+                        self.assertEqual(prep.kwargs["num_tokens"], rows)
+                        self.assertEqual(prep.kwargs["routed_scaling_factor"], 2.5)
+                        run = (
+                            deep_gemm.fp8_mxfp4_mega_moe
+                            if mxfp4
+                            else deep_gemm.fp8_mega_moe
+                        )
+                        self.assertEqual(
+                            run.call_args.kwargs["recipe"],
+                            (1, 1, 32) if mxfp4 else (128, 128, 128),
+                        )
+                        # No rank-local bound: every peer uses the buffer capacity,
+                        # including when this DP rank has no rows.
+                        self.assertNotIn("num_tokens_bound", run.call_args.kwargs)
+                        self.assertEqual(run.call_args.kwargs["activation_clamp"], 10.0)
+                        self.assertEqual(run.call_args.args[0].shape[0], max(rows, 1))
+        self.assertEqual(deep_gemm.mega_moe_pre_dispatch_sm90.call_count, 4)
+        self.assertEqual(deep_gemm.fp8_mega_moe.call_count, 2)
+        self.assertEqual(deep_gemm.fp8_mxfp4_mega_moe.call_count, 2)
+
     def test_buffer_cache_separates_mma_types(self):
         deep_gemm = self.deep_gemm
         expected_buffers = (object(), object())
