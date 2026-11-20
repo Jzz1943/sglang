@@ -21,7 +21,6 @@ from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
-
 from sglang.kernels.ops.moe.dsv4 import mega_moe_pre_dispatch
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
@@ -29,8 +28,10 @@ from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
 from sglang.srt.layers.moe.mega_gate import run_mega_gate, should_use_mega_gate
 from sglang.srt.layers.moe.mega_moe_sm90 import (
+    allocate_sm90_mxfp4_workspace,
     is_sm90_mega_moe_available,
     run_sm90_mega_routed,
+    should_reuse_sm90_mxfp4_weights,
 )
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
@@ -40,7 +41,6 @@ from sglang.srt.utils import is_hip, is_sm100_supported
 
 if TYPE_CHECKING:
     from deep_gemm import SymmBuffer
-
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
 
@@ -325,7 +325,9 @@ def _mega_moe_buffer(moe: DeepseekV2MoE):
     )
 
 
-def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
+def allocate_mega_moe_buffers(
+    model: torch.nn.Module, *, is_draft_worker: bool = False
+) -> None:
     """Allocate the MegaMoE symmetric buffers before the KV cache is sized, so the
     KV budget charges them like the weights rather than the runtime slack."""
     if not get_moe_a2a_backend().is_megamoe() or _use_amd_flydsl_mega_moe():
@@ -333,18 +335,22 @@ def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
     from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
 
     buffers = {}
+    experts = []
     for module in model.modules():
         if isinstance(module, DeepseekV2MoE) and is_mega_moe_experts_ready(
             module.experts
         ):
             buf = _mega_moe_buffer(module)
             buffers[id(buf)] = buf
+            experts.append(module.experts)
     if buffers:
         logger.info(
             "MegaMoE symmetric buffers resident before KV cache sizing: "
             f"{len(buffers)}, "
             f"{sum(b.buffer.nbytes for b in buffers.values()) / (1 << 30):.2f} GB"
         )
+
+    allocate_sm90_mxfp4_workspace(model, experts, is_draft_worker=is_draft_worker)
 
 
 MEGA_MOE_INPUT_TAG = "_mega_moe_input_in_buffer"
@@ -491,6 +497,9 @@ def _run_mega_routed(
         buf=buf,
         eplb_load_row=eplb_load_row,
         decode_like=decode_like,
+        reuse_sm90_weights=should_reuse_sm90_mxfp4_weights(
+            moe.experts, num_tokens, forward_batch
+        ),
     )
 
 
@@ -536,10 +545,10 @@ def run_mega_routed_experts(
     buf: Optional[SymmBuffer] = None,
     eplb_load_row: Optional[torch.Tensor] = None,
     decode_like: bool = False,
+    reuse_sm90_weights: bool = False,
 ) -> torch.Tensor:
     # Rows are this rank's tokens; the returned rows are fully combined.
     import deep_gemm
-
     from sglang.srt.runtime_context import get_parallel
 
     num_max_tokens_per_rank = (
@@ -588,6 +597,7 @@ def run_mega_routed_experts(
             hidden_size=hidden_size,
             activation_clamp=activation_clamp,
             routed_scaling_factor=routed_scaling_factor,
+            reuse_weights=reuse_sm90_weights,
         )
 
     # Both FP8 types go through the JIT pre-dispatch below, which folds the scale
@@ -878,7 +888,6 @@ def _is_mega_moe_localization_enabled() -> bool:
 
 def _transform_mega_moe_shared_sf(linear) -> torch.Tensor:
     from deep_gemm import transform_sf_into_required_layout
-
     from sglang.srt.layers.quantization.fp8_utils import inverse_transform_scale_ue8m0
 
     n, k = linear.weight.shape

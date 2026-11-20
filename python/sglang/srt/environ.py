@@ -1557,6 +1557,8 @@ class Envs:
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(2)
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
+    # P-only: pre-expand one layer into a runner-owned workspace for CP4 / 32K batches.
+    SGLANG_OPT_DEEPGEMM_MXFP4_PREFILL_WEIGHT_REUSE = EnvBool(False)
 
     # ===================================================================
     # Top-k kernels

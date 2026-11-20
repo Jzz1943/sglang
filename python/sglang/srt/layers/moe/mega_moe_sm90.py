@@ -15,14 +15,128 @@
 
 from __future__ import annotations
 
+import logging
+import math
 from typing import TYPE_CHECKING, Optional
 
 import torch
-
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.deepseek_common.utils import _device_sm
 
 if TYPE_CHECKING:
     from deep_gemm import SymmBuffer
+
+
+logger = logging.getLogger(__name__)
+
+# Only the validated CP4 / global-32K prefill bucket uses the reuse path.
+_MXFP4_REUSE_ROWS = 8192
+
+
+class SM90MXFP4Workspace:
+    """One runner-owned layer workspace, serialized by the routed forward stream."""
+
+    def __init__(self, weight_pairs):
+        shapes = {
+            tuple((*w.shape[:3], 32768) for w, _, _ in pair) for pair in weight_pairs
+        }
+        size = max(sum(math.prod(shape) for shape in pair) for pair in shapes)
+        self.storage = torch.empty(
+            size, dtype=torch.float8_e4m3fn, device=weight_pairs[0][0][0].device
+        )
+        self.views = {}
+        for pair in shapes:
+            first = math.prod(pair[0])
+            self.views[pair] = (
+                self.storage[:first].view(pair[0]),
+                self.storage[first : first + math.prod(pair[1])].view(pair[1]),
+            )
+
+    def outputs(self, experts):
+        shapes = tuple(
+            (*weights[0].shape[:3], 32768)
+            for weights in (experts.mega_l1_weights, experts.mega_l2_weights)
+        )
+        return self.views[shapes]
+
+
+def allocate_sm90_mxfp4_workspace(model, experts, *, is_draft_worker):
+    from sglang.srt.environ import envs
+    from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel
+
+    if (
+        not envs.SGLANG_OPT_DEEPGEMM_MXFP4_PREFILL_WEIGHT_REUSE.get()
+        or is_draft_worker
+        or get_disagg().disaggregation_mode != "prefill"
+    ):
+        return
+    if getattr(model, "_mega_moe_mxfp4_workspace", None) is not None:
+        return
+    if (
+        _device_sm != 90
+        or get_parallel().attn_cp_size != 4
+        or get_parallel().moe_ep_size != 4
+        or envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+        != _MXFP4_REUSE_ROWS
+    ):
+        raise ValueError(
+            "MXFP4 weight reuse requires SM90 CP4/EP4 prefill with an 8192-row buffer"
+        )
+    if get_exec().overlap.enable_two_batch_overlap:
+        raise ValueError("MXFP4 weight reuse requires serialized forwards")
+    if not experts or not all(
+        getattr(layer, "_mega_moe_sm90_mxfp4_weights", False)
+        and all(
+            weights[0].ndim == 4
+            for weights in (layer.mega_l1_weights, layer.mega_l2_weights)
+        )
+        for layer in experts
+    ):
+        raise ValueError("MXFP4 weight reuse requires tiled SM90 MegaMoE experts")
+    import deep_gemm
+
+    if not callable(getattr(deep_gemm, "expand_mxfp4_mega_moe_weights", None)):
+        raise RuntimeError("DeepGEMM lacks the MXFP4 weight expansion API")
+    workspace = SM90MXFP4Workspace(
+        [(layer.mega_l1_weights, layer.mega_l2_weights) for layer in experts]
+    )
+    # Compile and touch the expansion output outside capture and before KV sizing.
+    # Every forward still refreshes it; this is not a per-layer weight cache.
+    warmed_shapes = set()
+    for layer in experts:
+        output = workspace.outputs(layer)
+        shapes = tuple(t.shape for t in output)
+        if shapes not in warmed_shapes:
+            deep_gemm.expand_mxfp4_mega_moe_weights(
+                layer.mega_l1_weights, layer.mega_l2_weights, output
+            )
+            warmed_shapes.add(shapes)
+    model._mega_moe_mxfp4_workspace = workspace
+    for layer in experts:
+        layer._mega_moe_mxfp4_workspace = workspace
+    logger.info(
+        "MXFP4 prefill weight workspace resident before KV sizing: %.4f GiB, "
+        "shared by %d layers; %d rows/rank",
+        workspace.storage.nbytes / (1 << 30),
+        len(experts),
+        _MXFP4_REUSE_ROWS,
+    )
+
+
+def should_reuse_sm90_mxfp4_weights(experts, num_tokens, forward_batch):
+    if (
+        getattr(experts, "_mega_moe_mxfp4_workspace", None) is None
+        or num_tokens != _MXFP4_REUSE_ROWS
+        or forward_batch is None
+        or forward_batch.forward_mode != ForwardMode.EXTEND
+    ):
+        return False
+    metadata = forward_batch.attn_cp_metadata
+    # All ranks use this same CPU list; routing skew cannot split the dispatch.
+    return (
+        metadata is not None
+        and metadata.per_rank_actual_token == [_MXFP4_REUSE_ROWS] * 4
+    )
 
 
 def is_sm90_mega_moe_available(experts) -> bool:
@@ -52,6 +166,7 @@ def run_sm90_mega_routed(
     hidden_size: int,
     activation_clamp: Optional[float] = None,
     routed_scaling_factor: float = 1.0,
+    reuse_weights: bool = False,
 ) -> torch.Tensor:
     import deep_gemm
 
@@ -75,6 +190,16 @@ def run_sm90_mega_routed(
     )
     mxfp4 = getattr(experts, "_mega_moe_sm90_mxfp4_weights", False)
     run = deep_gemm.fp8_mxfp4_mega_moe if mxfp4 else deep_gemm.fp8_mega_moe
+    kwargs = {}
+    if reuse_weights:
+        workspace = experts._mega_moe_mxfp4_workspace
+        output = workspace.outputs(experts)
+        # Both expansion kernels and the consumer run on the current routed
+        # stream. The caller joins it before the next layer may overwrite output.
+        deep_gemm.expand_mxfp4_mega_moe_weights(
+            experts.mega_l1_weights, experts.mega_l2_weights, output
+        )
+        kwargs["preexpanded_weights"] = output
     run(
         y,
         experts.mega_l1_weights,
@@ -84,6 +209,7 @@ def run_sm90_mega_routed(
         activation="swiglu",
         activation_clamp=activation_clamp,
         fast_math=True,
+        **kwargs,
     )
     y = y[:num_tokens]
 

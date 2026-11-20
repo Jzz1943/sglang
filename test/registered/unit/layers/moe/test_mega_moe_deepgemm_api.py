@@ -7,7 +7,6 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
 import torch
-
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
@@ -16,9 +15,8 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.layers.moe import MoeA2ABackend, MoeRunnerBackend
+from sglang.srt.layers.moe import MoeA2ABackend, MoeRunnerBackend, mega_moe
 from sglang.srt.layers.moe import mega_gate as mega_gate_runtime
-from sglang.srt.layers.moe import mega_moe
 from sglang.srt.layers.moe import topk as topk_module
 from sglang.srt.layers.moe.fused_moe_triton import layer as fused_moe_layer_module
 from sglang.srt.layers.moe.topk import TopK
@@ -80,6 +78,95 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
         call = deep_gemm.get_symm_buffer_for_mega_moe.call_args
         self.assertEqual(call.kwargs.get("mma_type"), "mxf4xmxf4")
         self.assertNotIn("use_fp8_dispatch", call.kwargs)
+
+    def test_sm90_weight_reuse_is_one_runner_allocation_before_kv_sizing(self):
+        import sglang.srt.runtime_context as runtime
+        from sglang.srt.layers.moe import mega_moe_sm90 as sm90
+
+        def experts():
+            def weights():
+                return (
+                    torch.empty(1, 1, 1, 16384, dtype=torch.int8),
+                    torch.empty(1, 256, 4, dtype=torch.uint8),
+                    torch.ones(1),
+                )
+
+            return SimpleNamespace(
+                _mega_moe_sm90_mxfp4_weights=True,
+                mega_l1_weights=weights(),
+                mega_l2_weights=weights(),
+            )
+
+        layers = [experts(), experts()]
+        model = torch.nn.Module()
+        self.deep_gemm.expand_mxfp4_mega_moe_weights = MagicMock()
+        with (
+            patch.dict(sys.modules, {"deep_gemm": self.deep_gemm}),
+            envs.SGLANG_OPT_DEEPGEMM_MXFP4_PREFILL_WEIGHT_REUSE.override(True),
+            patch.object(sm90, "_device_sm", 90),
+            patch.object(
+                runtime,
+                "get_disagg",
+                return_value=SimpleNamespace(disaggregation_mode="prefill"),
+            ),
+            patch.object(
+                runtime,
+                "get_parallel",
+                return_value=SimpleNamespace(attn_cp_size=4, moe_ep_size=4),
+            ),
+            patch.object(
+                runtime,
+                "get_exec",
+                return_value=SimpleNamespace(
+                    overlap=SimpleNamespace(enable_two_batch_overlap=False)
+                ),
+            ),
+        ):
+            sm90.allocate_sm90_mxfp4_workspace(model, layers, is_draft_worker=False)
+            owner = model._mega_moe_mxfp4_workspace
+            self.deep_gemm.expand_mxfp4_mega_moe_weights.assert_called_once()
+            self.assertEqual(owner.storage.nbytes, 2 * 32768)
+            sm90.allocate_sm90_mxfp4_workspace(model, layers, is_draft_worker=False)
+            self.assertIs(owner, model._mega_moe_mxfp4_workspace)
+            for layer in layers:
+                self.assertIs(layer._mega_moe_mxfp4_workspace, owner)
+                for view in owner.outputs(layer):
+                    self.assertEqual(
+                        view.untyped_storage().data_ptr(), owner.storage.data_ptr()
+                    )
+            # A P process also constructs a draft runner. It must allocate nothing.
+            draft = torch.nn.Module()
+            sm90.allocate_sm90_mxfp4_workspace(draft, layers, is_draft_worker=True)
+            self.assertFalse(hasattr(draft, "_mega_moe_mxfp4_workspace"))
+            runtime.get_disagg.return_value.disaggregation_mode = "decode"
+            decode = torch.nn.Module()
+            sm90.allocate_sm90_mxfp4_workspace(decode, layers, is_draft_worker=False)
+            self.assertFalse(hasattr(decode, "_mega_moe_mxfp4_workspace"))
+            runtime.get_disagg.return_value.disaggregation_mode = "prefill"
+            runtime.get_exec.return_value.overlap.enable_two_batch_overlap = True
+            with self.assertRaisesRegex(ValueError, "serialized"):
+                sm90.allocate_sm90_mxfp4_workspace(
+                    torch.nn.Module(), layers, is_draft_worker=False
+                )
+
+    def test_sm90_weight_reuse_requires_uniform_large_prefill(self):
+        from sglang.srt.layers.moe.mega_moe_sm90 import should_reuse_sm90_mxfp4_weights
+
+        layer = SimpleNamespace(_mega_moe_mxfp4_workspace=object())
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            attn_cp_metadata=SimpleNamespace(per_rank_actual_token=[8192] * 4),
+        )
+        self.assertTrue(should_reuse_sm90_mxfp4_weights(layer, 8192, batch))
+        self.assertFalse(should_reuse_sm90_mxfp4_weights(layer, 8191, batch))
+        batch.attn_cp_metadata.per_rank_actual_token[-1] = 8191
+        self.assertFalse(should_reuse_sm90_mxfp4_weights(layer, 8192, batch))
+        batch.attn_cp_metadata.per_rank_actual_token = [8192] * 4
+        batch.forward_mode = ForwardMode.TARGET_VERIFY
+        self.assertFalse(should_reuse_sm90_mxfp4_weights(layer, 8192, batch))
+        self.assertFalse(
+            should_reuse_sm90_mxfp4_weights(SimpleNamespace(), 8192, batch)
+        )
 
     def test_sm90_mxfp4_buffer_does_not_reuse_legacy_fp8_buffer(self):
         deep_gemm = self.deep_gemm
