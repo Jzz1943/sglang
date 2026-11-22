@@ -149,6 +149,78 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                     torch.nn.Module(), layers, is_draft_worker=False
                 )
 
+    def test_sm90_active_weight_reuse_unions_physical_ids_before_expansion(self):
+        from sglang.srt.layers.moe.mega_moe_sm90 import (
+            SM90MXFP4Workspace,
+            run_sm90_mega_routed,
+        )
+
+        packed = torch.empty((2, 1, 1, 16384), dtype=torch.int8)
+        triple = (packed, torch.empty(0), torch.empty(0))
+        workspace = SM90MXFP4Workspace(
+            [(triple, triple)], num_ranks=4, active_experts=True
+        )
+        layer = SimpleNamespace(
+            mega_l1_weights=triple,
+            mega_l2_weights=triple,
+            _mega_moe_sm90_mxfp4_weights=True,
+            _mega_moe_mxfp4_workspace=workspace,
+        )
+        group = object()
+        buf = SimpleNamespace(
+            group=group, x=None, x_sf=None, topk_idx=None, topk_weights=None
+        )
+        ids = torch.tensor([[7, 2]], dtype=torch.int32)
+        calls = MagicMock()
+        dg = self.deep_gemm
+        for name in (
+            "mega_moe_pre_dispatch_sm90",
+            "build_mxfp4_mega_moe_expert_mask",
+            "expand_mxfp4_mega_moe_weights",
+            "fp8_mxfp4_mega_moe",
+        ):
+            setattr(dg, name, getattr(calls, name))
+        with (
+            patch.dict(sys.modules, {"deep_gemm": dg}),
+            patch.object(torch.distributed, "get_rank", return_value=2),
+            patch.object(torch.distributed, "all_reduce", calls.union),
+        ):
+            run_sm90_mega_routed(
+                layer,
+                torch.zeros((1, 8), dtype=torch.bfloat16),
+                ids,
+                torch.ones((1, 2)),
+                buf,
+                1,
+                hidden_size=8,
+                reuse_weights=True,
+            )
+        mask = workspace.active_expert_mask
+        self.assertEqual(mask.shape, (8,))
+        dg.build_mxfp4_mega_moe_expert_mask.assert_called_once_with(ids, mask)
+        calls.union.assert_called_once_with(
+            mask, op=torch.distributed.ReduceOp.MAX, group=group
+        )
+        self.assertEqual(
+            [call[0] for call in calls.mock_calls],
+            [
+                "mega_moe_pre_dispatch_sm90",
+                "build_mxfp4_mega_moe_expert_mask",
+                "union",
+                "expand_mxfp4_mega_moe_weights",
+                "fp8_mxfp4_mega_moe",
+            ],
+        )
+        self.assertEqual(
+            dg.expand_mxfp4_mega_moe_weights.call_args.kwargs["expert_offset"], 4
+        )
+        self.assertIs(
+            dg.expand_mxfp4_mega_moe_weights.call_args.kwargs["active_mask"], mask
+        )
+        full_workspace = SM90MXFP4Workspace([(triple, triple)])
+        self.assertIsNone(full_workspace.active_expert_mask)
+        self.assertEqual(workspace.storage.nbytes, full_workspace.storage.nbytes)
+
     def test_sm90_weight_reuse_requires_uniform_large_prefill(self):
         from sglang.srt.layers.moe.mega_moe_sm90 import should_reuse_sm90_mxfp4_weights
 

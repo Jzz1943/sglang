@@ -36,7 +36,7 @@ _MXFP4_REUSE_ROWS = 8192
 class SM90MXFP4Workspace:
     """One runner-owned layer workspace, serialized by the routed forward stream."""
 
-    def __init__(self, weight_pairs):
+    def __init__(self, weight_pairs, *, num_ranks=1, active_experts=False):
         shapes = {
             tuple((*w.shape[:3], 32768) for w, _, _ in pair) for pair in weight_pairs
         }
@@ -45,6 +45,18 @@ class SM90MXFP4Workspace:
             size, dtype=torch.float8_e4m3fn, device=weight_pairs[0][0][0].device
         )
         self.views = {}
+        self.active_expert_mask = None
+        if active_experts:
+            local_experts = weight_pairs[0][0][0].shape[0]
+            if any(
+                w.shape[0] != local_experts for pair in weight_pairs for w, _, _ in pair
+            ):
+                raise ValueError("Active-expert reuse requires equal expert counts")
+            self.active_expert_mask = torch.empty(
+                local_experts * num_ranks,
+                dtype=torch.int32,
+                device=self.storage.device,
+            )
         for pair in shapes:
             first = math.prod(pair[0])
             self.views[pair] = (
@@ -97,9 +109,23 @@ def allocate_sm90_mxfp4_workspace(model, experts, *, is_draft_worker):
 
     if not callable(getattr(deep_gemm, "expand_mxfp4_mega_moe_weights", None)):
         raise RuntimeError("DeepGEMM lacks the MXFP4 weight expansion API")
+    active_experts = envs.SGLANG_OPT_DEEPGEMM_MXFP4_PREFILL_ACTIVE_EXPERTS.get()
+    if active_experts and not callable(
+        getattr(deep_gemm, "build_mxfp4_mega_moe_expert_mask", None)
+    ):
+        raise RuntimeError("DeepGEMM lacks the MXFP4 active-expert mask API")
     workspace = SM90MXFP4Workspace(
-        [(layer.mega_l1_weights, layer.mega_l2_weights) for layer in experts]
+        [(layer.mega_l1_weights, layer.mega_l2_weights) for layer in experts],
+        num_ranks=get_parallel().moe_ep_size,
+        active_experts=active_experts,
     )
+    if active_experts:
+        # Compile outside capture. Full expansion below still touches the entire
+        # shared workspace before KV sizing; it is not a persistent layer cache.
+        deep_gemm.build_mxfp4_mega_moe_expert_mask(
+            torch.zeros((1, 1), dtype=torch.int32, device=workspace.storage.device),
+            workspace.active_expert_mask,
+        )
     # Compile and touch the expansion output outside capture and before KV sizing.
     # Every forward still refreshes it; this is not a per-layer weight cache.
     warmed_shapes = set()
@@ -116,10 +142,11 @@ def allocate_sm90_mxfp4_workspace(model, experts, *, is_draft_worker):
         layer._mega_moe_mxfp4_workspace = workspace
     logger.info(
         "MXFP4 prefill weight workspace resident before KV sizing: %.4f GiB, "
-        "shared by %d layers; %d rows/rank",
+        "shared by %d layers; %d rows/rank; expansion=%s",
         workspace.storage.nbytes / (1 << 30),
         len(experts),
         _MXFP4_REUSE_ROWS,
+        "active experts" if active_experts else "all experts",
     )
 
 
@@ -194,10 +221,30 @@ def run_sm90_mega_routed(
     if reuse_weights:
         workspace = experts._mega_moe_mxfp4_workspace
         output = workspace.outputs(experts)
+        expansion_kwargs = {}
+        mask = workspace.active_expert_mask
+        if mask is not None:
+            # IDs already name physical experts, after any EPLB remapping.
+            # All ranks enter under the same CP metadata guard and union on the
+            # consumer's EP group, on the current routed stream.
+            deep_gemm.build_mxfp4_mega_moe_expert_mask(topk_ids, mask)
+            torch.distributed.all_reduce(
+                mask, op=torch.distributed.ReduceOp.MAX, group=buf.group
+            )
+            expansion_kwargs = dict(
+                active_mask=mask,
+                expert_offset=(
+                    torch.distributed.get_rank(buf.group)
+                    * experts.mega_l1_weights[0].shape[0]
+                ),
+            )
         # Both expansion kernels and the consumer run on the current routed
         # stream. The caller joins it before the next layer may overwrite output.
         deep_gemm.expand_mxfp4_mega_moe_weights(
-            experts.mega_l1_weights, experts.mega_l2_weights, output
+            experts.mega_l1_weights,
+            experts.mega_l2_weights,
+            output,
+            **expansion_kwargs,
         )
         kwargs["preexpanded_weights"] = output
     run(
