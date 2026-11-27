@@ -1,0 +1,25 @@
+python/sglang/srt/layers/attention/flashattention_backend.py
+  s_338033a1aa0627::t_94e5f33ed5c5cc 1040
+test/registered/unit/spec/test_dflash_draft_kv_ring.py
+  s_338033a1aa0627::t_94e5f33ed5c5cc 157,160
+test/registered/unit/spec/test_dflash_draft_graph_eligibility.py
+  s_338033a1aa0627::t_04373d9f475644 9,17,22-25,51-52,63-66,111-113
+python/sglang/srt/speculative/dflash_draft_ring.py
+  s_338033a1aa0627::t_94e5f33ed5c5cc 46
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.4",
+  "base_commit_sha": "789001110d92543073edea81857dc1b8d6299a9c",
+  "prompts": {},
+  "sessions": {
+    "s_338033a1aa0627": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1aff4-fc3a-7992-8b99-337bf516d1ef",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": null
+    }
+  }
+}
