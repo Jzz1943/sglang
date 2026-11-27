@@ -1,0 +1,26 @@
+python/sglang/srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_w4a16_mxfp4_moe.py
+  s_c85c6ce817d070::t_756ae06ab1227f 57-59
+python/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py
+  s_c85c6ce817d070::t_756ae06ab1227f 1554-1556
+test/registered/unit/layers/quantization/test_compressed_tensors_fp4_schemes.py
+  s_c85c6ce817d070::t_756ae06ab1227f 387
+  s_c85c6ce817d070::t_c936bbca0c7d0a 389-413,417-420,422-427
+  s_c85c6ce817d070::t_997d45dd747780 414-416,421
+  s_c85c6ce817d070::t_e9ee1907c8c820 388
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.4",
+  "base_commit_sha": "8cea61875b37c18021ea047cae02ad7d48ebf4b6",
+  "prompts": {},
+  "sessions": {
+    "s_c85c6ce817d070": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a21d28-612e-75d3-9d15-7d7589b3d43c",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "Zhongze Jiang <jiangzhongze.jzz@ant-intl.com>"
+    }
+  }
+}
