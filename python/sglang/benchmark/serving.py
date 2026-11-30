@@ -249,7 +249,7 @@ async def async_request_trt_llm(
 
 
 def _extract_cache_from_sglext(data, output):
-    """Extract cache hit details from sglext in OAI-compatible responses."""
+    """Extract cached token counts, preferring SGLang's tier breakdown."""
     sglext = data.get("sglext") or {}
     details = sglext.get("cached_tokens_details")
     if details:
@@ -259,6 +259,12 @@ def _extract_cache_from_sglext(data, output):
             + (details.get("storage") or 0)
         )
         output.cached_tokens_details = details
+    elif output.cached_tokens_details is None:
+        cached = ((data.get("usage") or {}).get("prompt_tokens_details") or {}).get(
+            "cached_tokens"
+        )
+        if cached is not None:
+            output.cached_tokens = cached
 
 
 def _record_server_prompt_len(data, output):

@@ -16,6 +16,7 @@ import time
 import unittest
 from argparse import Namespace
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from unittest.mock import patch
 
 from sglang.benchmark.serving import (
     RequestFuncInput,
@@ -223,6 +224,36 @@ class TestBenchServingReasoningStream(CustomTestCase):
         self.assertEqual(out.generated_text, "thinking")
         self.assertGreater(out.ttft, 0.0)
         self.assertEqual(out.output_len, 1)
+
+    def test_cache_report_standard_usage_and_native_details(self):
+        """Report standard usage cache hits without overwriting native tier totals."""
+        for details in (None, {"device": 60, "host": 20}):
+            with self.subTest(details=details):
+                chunks = [_make_chunk(content="answer")]
+                if details is not None:
+                    chunks.append(
+                        {"choices": [], "sglext": {"cached_tokens_details": details}}
+                    )
+                chunks.append(
+                    {
+                        "choices": [],
+                        "usage": {
+                            "prompt_tokens": 100,
+                            "completion_tokens": 3,
+                            "prompt_tokens_details": {"cached_tokens": 70},
+                        },
+                    }
+                )
+                with patch(
+                    "sglang.benchmark.serving.args.cache_report", True, create=True
+                ):
+                    out = self._run(chunks)
+                self.assertTrue(out.success, msg=out.error)
+                self.assertEqual(out.prompt_len, 100)
+                self.assertEqual(out.output_len, 3)
+                self.assertEqual(out.cached_tokens, 70 if details is None else 80)
+                self.assertEqual(out.cached_tokens_details, details)
+                self.assertGreater(out.ttft, 0.0)
 
     def test_content_only_stream_unchanged(self):
         chunks = [
