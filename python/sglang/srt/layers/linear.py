@@ -283,6 +283,13 @@ class LinearBase(torch.nn.Module):
                 op_name=f"sglang.quant_method.{self.quant_method.__class__.__name__}.apply",
             )
 
+    def _get_weight_block_size(self):
+        # Mixed-precision schemes can define a different block size per layer.
+        weight_block_size = getattr(self, "weight_block_size", None)
+        if weight_block_size is not None:
+            return weight_block_size
+        return self.quant_method.quant_config.weight_block_size
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         raise NotImplementedError
 
@@ -951,7 +958,7 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
         Handle block-wise scale loading for MergedColumnParallelLinear.
         Similar to QKVParallelLinear._load_qkv_block_scale, but for merged column layers.
         """
-        weight_block_size = self.quant_method.quant_config.weight_block_size
+        weight_block_size = self._get_weight_block_size()
         block_n, _ = weight_block_size[0], weight_block_size[1]
         block_n = 1 if getattr(param, "format_ue8m0", False) else block_n
 
@@ -1052,7 +1059,7 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
         assert loaded_shard_id < len(self.output_sizes)
 
         if isinstance(param, BlockQuantScaleParameter):
-            weight_block_size = self.quant_method.quant_config.weight_block_size
+            weight_block_size = self._get_weight_block_size()
             raw_block_n, _ = weight_block_size[0], weight_block_size[1]
             block_n = 1 if getattr(param, "format_ue8m0", False) else raw_block_n
             shard_offset = (
@@ -1245,7 +1252,7 @@ class QKVParallelLinear(ColumnParallelLinear):
     def _load_qkv_block_scale(
         self, param: BasevLLMParameter, loaded_weight: torch.Tensor
     ):
-        block_n, _ = self.quant_method.quant_config.weight_block_size
+        block_n, _ = self._get_weight_block_size()
         q_size = self.total_num_heads * self.head_size // block_n
         k_size = self.total_num_kv_heads * self.head_size // block_n
         v_size = self.total_num_kv_heads * self.v_head_size // block_n
@@ -1311,7 +1318,7 @@ class QKVParallelLinear(ColumnParallelLinear):
         shard_size = self._get_shard_size_mapping(loaded_shard_id)
 
         if isinstance(param, BlockQuantScaleParameter):
-            weight_block_size = self.quant_method.quant_config.weight_block_size
+            weight_block_size = self._get_weight_block_size()
             raw_block_n, _ = weight_block_size[0], weight_block_size[1]
             block_n = 1 if getattr(param, "format_ue8m0", False) else raw_block_n
             shard_offset = (shard_offset + block_n - 1) // block_n

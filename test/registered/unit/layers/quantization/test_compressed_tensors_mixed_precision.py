@@ -4,18 +4,19 @@ Such a checkpoint used to load completely unquantized. ``ignore`` was matched by
 substring, so a parent module entry swallowed its quantized children, and the
 activation-quantization gate read the top-level format -- which compressed-tensors
 sets to ``mixed-precision`` when groups disagree -- dropping ``input_activations``
-for every group. Both are config-parsing paths, so these tests run on CPU.
+for every group. Block-scale loading must also use the matched layer scheme
+when the config has no global Linear target. These tests cover config parsing
+and TP scale partitioning on CPU.
 """
 
-from sglang.test.ci.ci_register import register_cpu_ci
-
-register_cpu_ci(est_time=14, suite="base-a-test-cpu")
-
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
 
+from sglang.srt.layers.linear import MergedColumnParallelLinear, QKVParallelLinear
+from sglang.srt.layers.parameter import BlockQuantScaleParameter
 from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsConfig,
 )
@@ -26,7 +27,10 @@ from sglang.srt.layers.quantization.compressed_tensors.utils import (
     check_equal_or_regex_match,
     should_ignore_layer,
 )
+from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=14, suite="base-a-test-cpu")
 
 EXPERTS_LAYER = "model.language_model.layers.0.mlp.experts"
 GATE_PROJ = f"{EXPERTS_LAYER}.0.gate_proj"
@@ -402,6 +406,80 @@ class TestMixedPrecisionFormat(CustomTestCase):
         self.assertEqual(scheme.pack_factor, 32 // 4)
         self.assertEqual(scheme.strategy, "group")
         self.assertEqual(scheme.group_size, 128)
+
+
+class TestMixedPrecisionBlockScaleLoading(CustomTestCase):
+    def test_merged_and_qkv_scale_partitions(self):
+        """Load fused or separate scales without a global Linear scheme.
+
+        Layer-specific block sizes must govern TP scale partitioning, while
+        configs with a global Linear target must retain their loading behavior.
+        """
+        for target in ("re:.*proj$", "Linear"):
+            group = {
+                **FP8_GROUP,
+                "targets": [target],
+                "weights": {
+                    **FP8_GROUP["weights"],
+                    "strategy": "block",
+                    "block_structure": [128, 128],
+                },
+            }
+            config = CompressedTensorsConfig.from_config(_mixed_precision_config(group))
+            for cls, sizes in (
+                (MergedColumnParallelLinear, [512, 1024]),
+                (QKVParallelLinear, [1024, 512, 512]),
+            ):
+                for fused in (False, True):
+                    for rank in range(4):
+                        with self.subTest(
+                            target=target, layer=cls.__name__, fused=fused, rank=rank
+                        ):
+                            layer = cls.__new__(cls)
+                            torch.nn.Module.__init__(layer)
+                            layer.quant_method = SimpleNamespace(quant_config=config)
+                            if target != "Linear":
+                                layer.weight_block_size = config.target_scheme_map[
+                                    target
+                                ]["weights"].block_structure
+                            layer.tp_group = SimpleNamespace(
+                                rank_in_group=rank, world_size=4
+                            )
+                            layer.use_presharded_weights = False
+                            layer.output_sizes = sizes
+                            if cls is QKVParallelLinear:
+                                layer.kv_tp_group = layer.tp_group
+                                layer.total_num_heads = 8
+                                layer.total_num_kv_heads = 4
+                                layer.num_heads = 2
+                                layer.num_kv_heads = 1
+                                layer.num_kv_head_replicas = 1
+                                layer.head_size = layer.v_head_size = 128
+                            blocks = [size // 128 for size in sizes]
+                            scale = torch.arange(
+                                sum(blocks) * 2, dtype=torch.float32
+                            ).reshape(-1, 2)
+                            param = BlockQuantScaleParameter(
+                                data=torch.full((sum(blocks) // 4, 2), float("nan")),
+                                input_dim=1,
+                                output_dim=0,
+                                weight_loader=layer.weight_loader_v2,
+                            )
+                            parts = scale.split(blocks)
+                            expected = torch.cat(
+                                [part.chunk(4)[rank] for part in parts]
+                            )
+                            if fused:
+                                layer.weight_loader_v2(param, scale)
+                            else:
+                                shard_ids = (
+                                    range(2)
+                                    if cls is MergedColumnParallelLinear
+                                    else ("q", "k", "v")
+                                )
+                                for shard_id, part in zip(shard_ids, parts):
+                                    layer.weight_loader_v2(param, part, shard_id)
+                            torch.testing.assert_close(param, expected, rtol=0, atol=0)
 
 
 if __name__ == "__main__":
