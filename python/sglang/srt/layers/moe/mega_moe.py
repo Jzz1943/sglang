@@ -143,7 +143,7 @@ def _get_mega_moe_symm_buffer(
     *,
     mma_type: str,
     activation: str = "swiglu",
-    sm90_fused: bool = False,
+    use_sm90_fp8_fp4: bool = False,
 ) -> SymmBuffer:
     import deep_gemm
 
@@ -159,11 +159,11 @@ def _get_mega_moe_symm_buffer(
             activation,
             num_shared_experts,
             deep_gemm.get_num_sms(),
-            sm90_fused,
+            use_sm90_fp8_fp4,
         )
         buf = _MEGA_MOE_SYMM_BUFFER.get(key)
         if buf is None:
-            if sm90_fused:
+            if use_sm90_fp8_fp4:
                 assert _device_sm == 90 and num_shared_experts == 0
                 buf = deep_gemm.get_symm_buffer_for_sm90_mega_moe(
                     group,
@@ -172,7 +172,7 @@ def _get_mega_moe_symm_buffer(
                     num_topk,
                     hidden,
                     intermediate_hidden,
-                    fused=True,
+                    use_fp8_fp4=True,
                     activation=activation,
                 )
             else:
@@ -321,7 +321,7 @@ def _mega_moe_buffer(moe: DeepseekV2MoE):
             0 if moe.mega_shared_l1_weights is None else moe.n_shared_experts
         ),
         mma_type=_mega_moe_mma_type(moe.experts),
-        sm90_fused=getattr(moe.experts, "_mega_moe_sm90_mxfp4_weights", False),
+        use_sm90_fp8_fp4=getattr(moe.experts, "_mega_moe_sm90_mxfp4_weights", False),
     )
 
 
@@ -573,7 +573,7 @@ def run_mega_routed_experts(
             num_shared_experts=num_shared_experts,
             mma_type=mma_type,
             activation=activation,
-            sm90_fused=getattr(experts, "_mega_moe_sm90_mxfp4_weights", False),
+            use_sm90_fp8_fp4=getattr(experts, "_mega_moe_sm90_mxfp4_weights", False),
         )
 
     if routing_in_buffer:

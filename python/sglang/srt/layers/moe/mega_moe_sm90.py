@@ -267,12 +267,12 @@ def build_sm90_mxfp4_mega_moe_experts_weights(experts) -> None:
     """Prepare tiled MXFP4 experts without retaining dense weights."""
     if getattr(experts, "_mega_moe_weights_built", False):
         return
-    from deep_gemm import transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90
+    from deep_gemm import transform_weights_for_fp8_mxfp4_mega_moe_sm90
 
     # The transform is independent per expert. Bound its temporary integer
     # tensors rather than preprocessing every local expert at once.
     chunks = [
-        transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90(
+        transform_weights_for_fp8_mxfp4_mega_moe_sm90(
             (w13, sf13), (w2, sf2), layout="tiled"
         )
         for w13, sf13, w2, sf2 in zip(

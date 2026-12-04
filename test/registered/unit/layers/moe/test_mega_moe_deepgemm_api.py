@@ -258,16 +258,18 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             patch.object(mega_moe, "_device_sm", 90),
         ):
             legacy = mega_moe._get_mega_moe_symm_buffer(group, **kwargs)
-            fused = mega_moe._get_mega_moe_symm_buffer(group, **kwargs, sm90_fused=True)
+            fp8_fp4 = mega_moe._get_mega_moe_symm_buffer(
+                group, **kwargs, use_sm90_fp8_fp4=True
+            )
             self.assertIs(
-                fused,
+                fp8_fp4,
                 mega_moe._get_mega_moe_symm_buffer(
                     group,
                     **kwargs,
-                    sm90_fused=True,
+                    use_sm90_fp8_fp4=True,
                 ),
             )
-        self.assertIsNot(legacy, fused)
+        self.assertIsNot(legacy, fp8_fp4)
         deep_gemm.get_symm_buffer_for_sm90_mega_moe.assert_called_once_with(
             group,
             8,
@@ -275,7 +277,7 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             2,
             512,
             256,
-            fused=True,
+            use_fp8_fp4=True,
             activation="swiglu",
         )
 
@@ -301,7 +303,7 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             no_combine=False,
         )
         self.deep_gemm.fp8_mxfp4_mega_moe = MagicMock()
-        self.deep_gemm.transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90 = MagicMock()
+        self.deep_gemm.transform_weights_for_fp8_mxfp4_mega_moe_sm90 = MagicMock()
         with (
             patch.dict(sys.modules, {"deep_gemm": self.deep_gemm}),
             patch.object(
@@ -333,8 +335,12 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             with self.assertRaisesRegex(ValueError, "intermediate"):
                 scheme.create_moe_runner(layer, config)
             layer.intermediate_size_per_partition = 2048
+            del self.deep_gemm.transform_weights_for_fp8_mxfp4_mega_moe_sm90
+            with self.assertRaisesRegex(ValueError, "DeepGEMM SM90 MXFP4 APIs"):
+                scheme.create_moe_runner(layer, config)
+            self.deep_gemm.transform_weights_for_fp8_mxfp4_mega_moe_sm90 = MagicMock()
             del self.deep_gemm.fp8_mxfp4_mega_moe
-            with self.assertRaisesRegex(ValueError, "PR #473"):
+            with self.assertRaisesRegex(ValueError, "DeepGEMM SM90 MXFP4 APIs"):
                 scheme.create_moe_runner(layer, config)
 
     def test_sm90_weight_conversion_retains_packed_expert_order(self):
@@ -372,14 +378,14 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             )
 
         deep_gemm = self.deep_gemm
-        deep_gemm.transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90 = MagicMock(
+        deep_gemm.transform_weights_for_fp8_mxfp4_mega_moe_sm90 = MagicMock(
             side_effect=transform,
         )
         with patch.dict(sys.modules, {"deep_gemm": deep_gemm}):
             build_sm90_mxfp4_mega_moe_experts_weights(layer)
             build_sm90_mxfp4_mega_moe_experts_weights(layer)
         self.assertEqual(
-            deep_gemm.transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90.call_count,
+            deep_gemm.transform_weights_for_fp8_mxfp4_mega_moe_sm90.call_count,
             2,
         )
         for index, prefix in enumerate(("w13", "w2"), 1):

@@ -208,11 +208,11 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
                 callable(getattr(deep_gemm, name, None))
                 for name in (
                     "fp8_mxfp4_mega_moe",
-                    "transform_weights_for_fp8_mxfp4_fused_mega_moe_sm90",
+                    "transform_weights_for_fp8_mxfp4_mega_moe_sm90",
                 )
             ):
                 raise ValueError(
-                    "SM90 MXFP4 MegaMoE requires the PR #473 DeepGEMM APIs."
+                    "SM90 MXFP4 MegaMoE requires the updated DeepGEMM SM90 MXFP4 APIs."
                 )
             # Routing, dispatch and combine belong to the model-level MegaMoE path.
             self.runner = None
