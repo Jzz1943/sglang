@@ -1,0 +1,27 @@
+test/registered/unit/layers/quantization/test_compressed_tensors_fp4_schemes.py
+  s_c85c6ce817d070::t_7807330ced9e32 413-415,425
+  s_c85c6ce817d070::t_6c9bcf8e35768c 395,403-407,409,411-412,418-424
+python/sglang/srt/layers/quantization/mxfp4.py
+  s_c85c6ce817d070::t_98008999cff2ae 360-361
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "5470e56d4b22657386a5f80f6f4c6a8e52cb75b3",
+  "prompts": {},
+  "sessions": {
+    "s_c85c6ce817d070": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a21d28-612e-75d3-9d15-7d7589b3d43c",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "Zhongze Jiang <jiangzhongze.jzz@ant-intl.com>"
+    }
+  },
+  "trace_turns": {
+    "t_6c9bcf8e35768c": 14,
+    "t_7807330ced9e32": 14,
+    "t_98008999cff2ae": 14
+  }
+}
