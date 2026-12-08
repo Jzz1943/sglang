@@ -1,0 +1,40 @@
+python/sglang/srt/arg_groups/overrides.py
+  s_efad246b912012::t_a6075473a85fb5 691,737-743,761,776-782,789-796
+test/registered/kernels/ops/kvcache/test_hisparse.py
+  s_efad246b912012::t_742ce1d5746679 1248-1251
+test/registered/unit/server_args/test_server_args.py
+  s_efad246b912012::t_6941a1546e71a3 2233,2237,2243,2263,2283-2284,2286-2289,2298-2341
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "39807914551266a932ade931eafcf8e56cab1020",
+  "prompts": {},
+  "sessions": {
+    "s_efad246b912012": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1a490-15d4-76e3-ae78-14cfe9d04e9f",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "Zhongze Jiang <jiangzhongze.jzz@ant-intl.com>"
+    }
+  },
+  "trace_turns": {
+    "t_0119a0017b7e27": 38,
+    "t_08dd9cc0e09aaa": 38,
+    "t_14aa62db197ac4": 38,
+    "t_18a290efdfa3fb": 38,
+    "t_275b9e632b894e": 40,
+    "t_2c97150c98300a": 38,
+    "t_333ab63af1a806": 38,
+    "t_60c37c6386287f": 40,
+    "t_63419160b4d618": 38,
+    "t_780234387d796b": 40,
+    "t_7d597119745060": 38,
+    "t_ae4410973ce37e": 38,
+    "t_cfc858636c29e4": 40,
+    "t_e035758b9823ab": 35,
+    "t_e974b616b18712": 35
+  }
+}
