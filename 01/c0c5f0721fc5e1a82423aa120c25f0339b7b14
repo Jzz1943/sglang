@@ -1,0 +1,27 @@
+python/sglang/srt/disaggregation/nixl/conn.py
+  s_efad246b912012::t_889c38eb99876d 518,1282,1285-1287,1310,1330-1331,1388-1390,1393-1417,1419,1421-1424,1426-1429,1431-1437,1789-1790,2017-2018,2227,2234-2235,2441,2445-2457,2459,2463,2466-2467,2481
+python/sglang/srt/disaggregation/nixl/local_shm.py
+  s_efad246b912012::t_3013cbdc40f60f 176-182,185-198,212-213,277,323-328,332-343,345,347-362
+test/registered/unit/disaggregation/test_nixl_backend_basic.py
+  s_efad246b912012::t_f54f83b9e19def 277,363,647,1543,1619,1624
+test/registered/unit/disaggregation/test_nixl_deferred_kv_release.py
+  s_efad246b912012::t_e6e5e3663cd8cb 8,27,130-184,219
+test/registered/unit/disaggregation/test_nixl_local_shm.py
+  s_efad246b912012::t_48a52a87882ea9 9,28-31,45-48,70-77,85-92,127-144,185,201-220,259,264,268,270-278,287-288,310-312,326-333,335-355,358-420,429-432,434,437,442-443,446,453,456-459,464-471,628
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "01c0c5f0721fc5e1a82423aa120c25f0339b7b14",
+  "prompts": {},
+  "sessions": {
+    "s_efad246b912012": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1a490-15d4-76e3-ae78-14cfe9d04e9f",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "Zhongze Jiang <jiangzhongze.jzz@ant-intl.com>"
+    }
+  }
+}
