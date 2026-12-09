@@ -1,0 +1,43 @@
+rust/sglang-server/src/api_server/disaggregation/bootstrap.rs
+  s_efad246b912012::t_5ed37776971334 32-33,231-232,338,701-703,705-721
+  s_efad246b912012::t_1920110a76d80e 704,722
+test/registered/unit/disaggregation/test_pd_spec_kv_layout.py
+  s_efad246b912012::t_5ed37776971334 179-196,198-208
+  s_efad246b912012::t_1c0a1f52b03d43 197
+test/registered/unit/disaggregation/test_register_to_bootstrap.py
+  s_efad246b912012::t_5ed37776971334 176
+python/sglang/srt/disaggregation/base/conn.py
+  s_efad246b912012::t_1d74a55be7d94f 81
+python/sglang/srt/disaggregation/common/conn.py
+  s_efad246b912012::t_40662d152ddf3e 235,2166,3377-3389,3846-3848,3963,4069-4072
+python/sglang/srt/disaggregation/decode.py
+  s_efad246b912012::t_dbc560905270d1 904
+test/registered/unit/disaggregation/test_receiver_connection_pool.py
+  s_efad246b912012::t_819dcf6b30a6ba 95,129-161
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a264467a3110954018b8e7e9c5af163b2e2ba5b8",
+  "prompts": {},
+  "sessions": {
+    "s_efad246b912012": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1a490-15d4-76e3-ae78-14cfe9d04e9f",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "Zhongze Jiang <jiangzhongze.jzz@ant-intl.com>"
+    }
+  },
+  "trace_turns": {
+    "t_45e1ab39df8a4f": 65,
+    "t_5ed37776971334": 65,
+    "t_84600433fe559e": 65,
+    "t_94c162feb020bd": 65,
+    "t_9ac4a0f71ad0fd": 72,
+    "t_a89d3a2ff3e9e3": 65,
+    "t_d5369d35b439c9": 65,
+    "t_de826f5fc321e3": 72
+  }
+}
