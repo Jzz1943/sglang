@@ -1,0 +1,24 @@
+test/registered/unit/disaggregation/test_nixl_local_shm.py
+  s_efad246b912012::t_5ed37776971334 270
+  s_efad246b912012::t_20228a9006c1ca 325-335
+python/sglang/srt/disaggregation/nixl/conn.py
+  s_efad246b912012::t_7286e0c634ad28 1322-1342,1362,2451-2470,4084-4097
+test/registered/unit/disaggregation/test_nixl_backend_basic.py
+  s_efad246b912012::t_6a013a2ba32be3 1510,1550,1556-1582
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f83a750822c96c0bcd2dc4e036fb0d7addd21078",
+  "prompts": {},
+  "sessions": {
+    "s_efad246b912012": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1a490-15d4-76e3-ae78-14cfe9d04e9f",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "Zhongze Jiang <jiangzhongze.jzz@ant-intl.com>"
+    }
+  }
+}
