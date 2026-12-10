@@ -1,0 +1,38 @@
+python/sglang/srt/disaggregation/base/conn.py
+  s_efad246b912012::t_3a8ce84669a5d5 76-77
+test/registered/unit/disaggregation/test_hybrid_dsa_draft_disagg_state_kv_args.py
+  s_efad246b912012::t_ec0c0c970f81b4 7-8,24-26,86-88
+test/registered/unit/disaggregation/test_nixl_backend_basic.py
+  s_efad246b912012::t_69070c9564d973 29
+  s_efad246b912012::t_ec0c0c970f81b4 1535,1566,1579,1588-1607,1609,1612-1615,1618,1623-1625,1661-1668,1674
+  s_efad246b912012::t_f4922133744faa 1626-1638
+python/sglang/srt/disaggregation/nixl/conn.py
+  s_efad246b912012::t_f4922133744faa 2374-2379,2647-2651
+  s_efad246b912012::t_69070c9564d973 2646
+  s_efad246b912012::t_6cffe2f1a4424d 2392-2405,2614,2641-2645,2652-2676,4180
+python/sglang/srt/disaggregation/nixl/peer_info.py
+  s_efad246b912012::t_3a8ce84669a5d5 110
+test/registered/unit/disaggregation/test_receiver_connection_pool.py
+  s_efad246b912012::t_ec0c0c970f81b4 226
+python/sglang/srt/disaggregation/nixl/wire/legacy.py
+  s_efad246b912012::t_db46504417f4f9 117,120-126,195
+python/sglang/srt/disaggregation/utils.py
+  s_efad246b912012::t_3a8ce84669a5d5 2104-2105,2107-2109
+  s_efad246b912012::t_f4922133744faa 2059-2060,2101-2103,2106
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f4bb800884a8c458f7dfce4b8725a3032bba48db",
+  "prompts": {},
+  "sessions": {
+    "s_efad246b912012": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1a490-15d4-76e3-ae78-14cfe9d04e9f",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "Zhongze Jiang <jiangzhongze.jzz@ant-intl.com>"
+    }
+  }
+}
