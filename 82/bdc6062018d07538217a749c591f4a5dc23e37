@@ -1,0 +1,31 @@
+test/registered/unit/disaggregation/test_nixl_deferred_kv_release.py
+  s_efad246b912012::t_a5948749ad0092 264-270,272,274,288-293,297-301,303-305,314,345-347,350-354,356,365-367,423
+  s_efad246b912012::t_767f350584a10d 294-296
+  s_efad246b912012::t_72cf0ba62a1e3a 221-227,348-349,369
+python/sglang/srt/disaggregation/nixl/conn.py
+  s_efad246b912012::t_c3af15b288e312 1521-1525,1549-1551,1565-1568,2475-2477,3499-3505
+  s_efad246b912012::t_634b1bbb2e2288 292-295,684,1496,1530,1536-1541,1560,1563-1564,2469-2470,2474,2478,3497-3498,3507
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "82bdc6062018d07538217a749c591f4a5dc23e37",
+  "prompts": {},
+  "sessions": {
+    "s_efad246b912012": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1a490-15d4-76e3-ae78-14cfe9d04e9f",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "Zhongze Jiang <jiangzhongze.jzz@ant-intl.com>"
+    }
+  },
+  "trace_turns": {
+    "t_634b1bbb2e2288": 101,
+    "t_72cf0ba62a1e3a": 101,
+    "t_767f350584a10d": 101,
+    "t_a5948749ad0092": 101,
+    "t_c3af15b288e312": 101
+  }
+}
