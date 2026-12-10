@@ -1,0 +1,57 @@
+python/sglang/srt/disaggregation/common/conn.py
+  s_efad246b912012::t_e1795f9f268d18 447,875,891
+test/registered/unit/disaggregation/test_nixl_backend_basic.py
+  s_efad246b912012::t_e1795f9f268d18 108,155,184,275,970,1061,1198,1307,1525-1526,1663,1669,1673,1768,1820
+docs/docs/advanced_features/hisparse_guide.mdx
+  s_efad246b912012::t_7d2f3c09e4fc1b 35,38-41,167,169,173,180,184,214,283
+python/sglang/srt/disaggregation/nixl/peer_info.py
+  s_efad246b912012::t_e1795f9f268d18 19,109
+python/sglang/srt/disaggregation/base/conn.py
+  s_efad246b912012::t_e1795f9f268d18 81-82
+python/sglang/srt/disaggregation/decode.py
+  s_efad246b912012::t_e1795f9f268d18 979,982
+test/registered/unit/disaggregation/test_nixl_intra_node_shm.py
+  s_efad246b912012::t_f4922133744faa 170-172,176
+  s_efad246b912012::t_74300eb0a0a709 73-92
+  s_efad246b912012::t_e1795f9f268d18 14-35,129-167,186-275,299,319-752
+  s_efad246b912012::t_ec0c0c970f81b4 291-294,300
+  s_efad246b912012::t_bc6218ab3cc5f4 13
+test/registered/unit/disaggregation/test_nixl_deferred_kv_release.py
+  s_efad246b912012::t_e1795f9f268d18 30,46,145-146,152,238,275-276,278-280,286,329,331,335,338-339,342,347,352-353,372-373,375,415,423,430,449
+python/sglang/srt/disaggregation/nixl/intra_node_shm.py
+  s_efad246b912012::t_e1795f9f268d18 1-354
+test/registered/unit/disaggregation/test_receiver_connection_pool.py
+  s_efad246b912012::t_e1795f9f268d18 50-51
+python/sglang/srt/disaggregation/nixl/conn.py
+  s_efad246b912012::t_e1795f9f268d18 59-63,453-454,466-467,504-511,513,519-520,528,530,532,653-655,1025,1027-1028,1030-1031,1034-1036,1038-1040,1042-1045,1060,1063,1065,1070-1075,1084,1087,1090-1091,1093,1103,1106,1109,1111-1112,1115,1117-1118,1128,1130,1133,1135,1143,1169-1170,1174,1185,1218,1224,1230,1233,1243,1245,1261-1262,1269,1276,1281,1295-1296,1298,1301-1302,1304-1305,1324,1334,1336,1920,2135,2220,2357,2580,2583,3298,3922,4161
+python/sglang/srt/disaggregation/nixl/wire/legacy.py
+  s_efad246b912012::t_e1795f9f268d18 40,117,121-122,143,146,150-152,160,194
+docs/docs/advanced_features/pd_disaggregation.mdx
+  s_efad246b912012::t_4784d9bc6bae0a 611,613
+docs/docs/references/environment_variables.mdx
+  s_efad246b912012::t_47d6c46f2c8735 1614-1615
+python/sglang/srt/environ.py
+  s_efad246b912012::t_463049dc9f138e 906,908
+python/sglang/srt/managers/hisparse_coordinator.py
+  s_efad246b912012::t_882b2663f97d84 700
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "0009a0ea0de8ef18bdb327d63ef0ac145969f3f4",
+  "prompts": {},
+  "sessions": {
+    "s_efad246b912012": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1a490-15d4-76e3-ae78-14cfe9d04e9f",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "Zhongze Jiang <jiangzhongze.jzz@ant-intl.com>"
+    }
+  },
+  "trace_turns": {
+    "t_7d2f3c09e4fc1b": 134,
+    "t_e1795f9f268d18": 133
+  }
+}
