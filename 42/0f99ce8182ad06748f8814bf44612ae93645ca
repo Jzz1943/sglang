@@ -1,0 +1,37 @@
+test/registered/unit/disaggregation/test_nixl_backend_basic.py
+  s_efad246b912012::t_f4922133744faa 1630-1631
+  s_efad246b912012::t_ec0c0c970f81b4 46-55,1706-1725,1734,1750,1752
+  s_efad246b912012::t_03519fa2326756 56,1624,1632-1634,1751,1753-1755,1763-1765
+python/sglang/srt/disaggregation/nixl/wire/legacy.py
+  s_efad246b912012::t_ec0c0c970f81b4 147-149
+  s_efad246b912012::t_db46504417f4f9 14,40,137-140,142-143,150-152,154-156
+  s_efad246b912012::t_62917c754172c7 141,144-146,153,157-158,188
+python/sglang/srt/disaggregation/nixl/peer_info.py
+  s_efad246b912012::t_db46504417f4f9 8,19-26,28-29,109
+  s_efad246b912012::t_f4922133744faa 27
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "420f99ce8182ad06748f8814bf44612ae93645ca",
+  "prompts": {},
+  "sessions": {
+    "s_efad246b912012": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1a490-15d4-76e3-ae78-14cfe9d04e9f",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "Zhongze Jiang <jiangzhongze.jzz@ant-intl.com>"
+    }
+  },
+  "trace_turns": {
+    "t_3a8ce84669a5d5": 132,
+    "t_69070c9564d973": 132,
+    "t_74300eb0a0a709": 128,
+    "t_db46504417f4f9": 132,
+    "t_ec0c0c970f81b4": 132,
+    "t_f4922133744faa": 132,
+    "t_fd054214102469": 124
+  }
+}
