@@ -1,0 +1,28 @@
+python/sglang/srt/disaggregation/common/conn.py
+  s_efad246b912012::t_e3979921c8dec1 2323,2325,2329-2332,2336-2338
+  s_efad246b912012::t_d91d6d3923d76a 2326-2328
+test/registered/unit/disaggregation/test_nixl_deferred_kv_release.py
+  s_efad246b912012::t_d91d6d3923d76a 368,420-427,436-437,442-443
+test/registered/unit/disaggregation/test_pd_role_switch.py
+  s_efad246b912012::t_e3979921c8dec1 376,378
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "28bc35b1775ece07098414087e67ec66b536d5cc",
+  "prompts": {},
+  "sessions": {
+    "s_efad246b912012": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1a490-15d4-76e3-ae78-14cfe9d04e9f",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "Zhongze Jiang <jiangzhongze.jzz@ant-intl.com>"
+    }
+  },
+  "trace_turns": {
+    "t_d91d6d3923d76a": 98,
+    "t_e3979921c8dec1": 98
+  }
+}
