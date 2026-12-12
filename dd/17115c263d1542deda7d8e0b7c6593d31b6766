@@ -1,0 +1,61 @@
+docs/docs/advanced_features/hisparse_guide.mdx
+  s_efad246b912012::t_b549fa6e7de69e 9,17,35,49-50,168,209,211
+python/sglang/kernels/jit/csrc/kvcacheio/hisparse.cuh
+  s_efad246b912012::t_d4718bff33aa63 374,411-412,464,522-525,603,609,671,772-773,888,907,926,945
+python/sglang/kernels/ops/kvcache/hisparse.py
+  s_efad246b912012::t_da15d89be5c9cd 239,253,268,365,371-384,401,492,496-498,538
+python/sglang/srt/arg_groups/hisparse_hook.py
+  s_efad246b912012::t_a993ea7d791049 21
+python/sglang/srt/arg_groups/overrides.py
+  s_efad246b912012::t_f8584c15105370 691,737-743,761,776-782,789-797
+python/sglang/srt/disaggregation/base/conn.py
+  s_efad246b912012::t_b72cce03d4a27c 75-76
+python/sglang/srt/disaggregation/nixl/conn.py
+  s_efad246b912012::t_4c6cb41380fa25 459,1374-1375,1602-1603,2023,2026-2066,2068,2072,2075-2076,2090,2262,2289-2324,3673-3682,3706-3714,3726-3732,3745-3749,3863,3874-3876
+python/sglang/srt/disaggregation/nixl/peer_info.py
+  s_efad246b912012::t_7bea4c9bc9c3ee 63,97-98
+python/sglang/srt/disaggregation/nixl/wire/legacy.py
+  s_efad246b912012::t_e0a7428dd6d48e 115-119,165,250-258
+python/sglang/srt/disaggregation/nixl/wire/v1.py
+  s_efad246b912012::t_8cc2af3a430e95 1,27-28,30,75-78,81,88,90-91,124-126,134-135,144,199,238-240
+python/sglang/srt/disaggregation/utils.py
+  s_efad246b912012::t_6df8656eb0f870 2041-2042,2088-2096
+python/sglang/srt/managers/hisparse_coordinator.py
+  s_efad246b912012::t_a50d2b5c0c40d2 609,673-682,1502-1503
+python/sglang/srt/managers/scheduler_components/pool_stats_observer.py
+  s_efad246b912012::t_20d5a11636305c 120-123
+python/sglang/srt/mem_cache/static_kv_storage.py
+  s_efad246b912012::t_8dc75eba430e07 20,726-730,733,735,743
+test/registered/kernels/ops/kvcache/test_hisparse.py
+  s_efad246b912012::t_7241b637e6c9e2 1181-1249
+test/registered/unit/disaggregation/test_disaggregation_wire.py
+  s_efad246b912012::t_0881a015623224 2990,3060-3070,3206-3207,3223-3227,3233-3236
+test/registered/unit/disaggregation/test_hybrid_dsa_draft_disagg_state_kv_args.py
+  s_efad246b912012::t_cea6f8c7c85ca3 7-8,24-26,86-88
+test/registered/unit/disaggregation/test_nixl_backend_basic.py
+  s_efad246b912012::t_2e4cd342ce6f5f 29,280,366,650,1509,1514,1543,1545,1551,1557-1618,1640-1646,1685,1690,1708,1722-1723,1738-1745,1748,1750-1754
+test/registered/unit/disaggregation/test_nixl_deferred_kv_release.py
+  s_efad246b912012::t_721910b2ef79ab 193
+test/registered/unit/disaggregation/test_receiver_connection_pool.py
+  s_efad246b912012::t_7b11edaf3df422 167
+test/registered/unit/managers/scheduler_components/test_invariant_checker.py
+  s_efad246b912012::t_ed156b4e3b624d 44-92
+test/registered/unit/server_args/test_server_args.py
+  s_efad246b912012::t_fcb7af6db06c97 2262,2266,2272,2292,2312-2313,2315-2318,2320-2369
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "dd17115c263d1542deda7d8e0b7c6593d31b6766",
+  "prompts": {},
+  "sessions": {
+    "s_efad246b912012": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1a490-15d4-76e3-ae78-14cfe9d04e9f",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Zhongze Jiang <jiangzhongze.jzz@ant-intl.com>"
+    }
+  }
+}
