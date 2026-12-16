@@ -67,6 +67,7 @@ python/sglang/kernels/jit/csrc/gemm/per_token_quant_fp8.cuh
     "t_57ec72d4ec8284": 229,
     "t_5a74fdef7f8959": 229,
     "t_5b561d25821dc0": 229,
+    "t_6c6be6592e981e": 34,
     "t_7e602c46be3b06": 235,
     "t_86985007166262": 229,
     "t_9773422fa07b67": 235,
