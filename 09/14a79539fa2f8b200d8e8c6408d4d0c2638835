@@ -1,0 +1,22 @@
+docs/cookbook/autoregressive/GLM/GLM-5.3-Flash.mdx
+  s_4bf2509ba256ba::t_4391cc8af08119 529-530
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "0914a79539fa2f8b200d8e8c6408d4d0c2638835",
+  "prompts": {},
+  "sessions": {
+    "s_4bf2509ba256ba": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27920-b45b-73a1-869b-5b918777dd2e",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Zhongze Jiang <jiangzhongze.jzz@ant-intl.com>"
+    }
+  },
+  "trace_turns": {
+    "t_4391cc8af08119": 48
+  }
+}
