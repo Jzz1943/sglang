@@ -1,0 +1,21 @@
+python/sglang/srt/disaggregation/common/conn.py
+  s_efad246b912012::t_33b01a2785a617 250-252,256-259,1641-1649,3906,3913-3914,3916,3918-3925,3928,3934-3942,3947-3965
+test/registered/unit/disaggregation/test_deferred_decode_kv_release.py
+  s_efad246b912012::t_ed8f33f56c1dbf 24,382-392,400,606,609,612-615,617-646
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "a32f3ddffa436394265f5419df6fbef12d4d5bec",
+  "prompts": {},
+  "sessions": {
+    "s_efad246b912012": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1a490-15d4-76e3-ae78-14cfe9d04e9f",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Zhongze Jiang <jiangzhongze.jzz@ant-intl.com>"
+    }
+  }
+}
