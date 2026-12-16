@@ -1,0 +1,80 @@
+python/sglang/srt/layers/layer_boundary/factories.py
+  s_2ef3693b5bef4b::t_86985007166262 316,370,485,502,535,784-785
+python/sglang/srt/models/glm5_next.py
+  s_2ef3693b5bef4b::t_5a74fdef7f8959 353-359,409-411,431,439,441,1034,1037
+  s_2ef3693b5bef4b::t_3fbe25c43360a1 350-352,360-362,372,390,393-408,412-430,432-438,440,442,444,447-449,1003,1005-1006,1009,1041,1043-1050,1057,1285-1287
+  s_2ef3693b5bef4b::t_190704193e57e5 443,445-446,730-731,1042
+  s_2ef3693b5bef4b::t_5b561d25821dc0 1000-1002,1007-1008,1051-1053
+test/registered/kernels/ops/quantization/test_per_token_quant_fp8.py
+  s_2ef3693b5bef4b::t_0f67bba4c79fef 156-177
+python/sglang/kernels/ops/quantization/per_token_quant_fp8.py
+  s_2ef3693b5bef4b::t_5b561d25821dc0 38-41
+  s_2ef3693b5bef4b::t_86985007166262 17-19,33-37,42,49,62,64-78
+  s_2ef3693b5bef4b::t_e5b22d8ea23091 46
+python/sglang/kernels/ops/memory/interleave_rows_fp8.py
+  s_2ef3693b5bef4b::t_f754367af1c978 1-7,9-27,29-59
+  s_2ef3693b5bef4b::t_e5b22d8ea23091 8,28
+python/sglang/kernels/ops/memory/__init__.py
+  s_2ef3693b5bef4b::t_e5b22d8ea23091 68-76
+test/registered/unit/layer_boundary/test_token_order_attention.py
+  s_2ef3693b5bef4b::t_b7d61eab17a284 14,16,28,84-93,97-108,112-121
+  s_2ef3693b5bef4b::t_5b561d25821dc0 94-96,109-111
+  s_2ef3693b5bef4b::t_4cbdfc2e3ec5bc 122
+test/registered/kernels/ops/memory/test_interleave_rows.py
+  s_2ef3693b5bef4b::t_0f67bba4c79fef 113-136
+test/registered/cp/test_kda_fp8_transport.py
+  s_2ef3693b5bef4b::t_b4cf459bd799a6 1-3,5-14,16-19,27-35,37-40,45-48,55-57,66-67,69-71,73,77-80,91-94,196-198
+  s_2ef3693b5bef4b::t_5b561d25821dc0 41-44,49-54,58-65,81-87,90
+  s_2ef3693b5bef4b::t_9773422fa07b67 68,74,88-89,95-195
+  s_2ef3693b5bef4b::t_2daf32c62b6eff 4,15,20-26,199
+  s_2ef3693b5bef4b::t_a6c930bbede2cf 36,72,75-76
+test/registered/unit/models/test_glm5_next_bfg_fusion.py
+  s_2ef3693b5bef4b::t_2f95b7e3a6050a 326-335,337-338,340,471,480-482,486
+  s_2ef3693b5bef4b::t_5517207cf71cc4 462-467,515-517
+  s_2ef3693b5bef4b::t_e3f484a889ac57 442-461,468-470,472-479,487-514,518-532
+  s_2ef3693b5bef4b::t_7e602c46be3b06 336,339
+  s_2ef3693b5bef4b::t_0fbd4dc7f7604c 483-485
+python/sglang/srt/layers/cp/kda_fp8_transport.py
+  s_2ef3693b5bef4b::t_e5b22d8ea23091 29,61
+  s_2ef3693b5bef4b::t_f754367af1c978 1-28,30-60,62-64
+python/sglang/kernels/jit/csrc/gemm/per_token_quant_fp8.cuh
+  s_2ef3693b5bef4b::t_57ec72d4ec8284 121-127,130-131,144-148,160-161,180-181,189-190,194-210
+  s_2ef3693b5bef4b::t_bec156aa3e93d6 211
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "e98723f8e03e2df0aa7b7805a95bc3dd266e6ce4",
+  "prompts": {},
+  "sessions": {
+    "s_2ef3693b5bef4b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a24983-da2b-7df3-bbb7-361a2ddfde20",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "Zhongze Jiang <jiangzhongze.jzz@ant-intl.com>"
+    }
+  },
+  "trace_turns": {
+    "t_0f67bba4c79fef": 229,
+    "t_0fbd4dc7f7604c": 235,
+    "t_190704193e57e5": 235,
+    "t_2daf32c62b6eff": 229,
+    "t_2f95b7e3a6050a": 235,
+    "t_3fbe25c43360a1": 229,
+    "t_5517207cf71cc4": 233,
+    "t_57ec72d4ec8284": 229,
+    "t_5a74fdef7f8959": 229,
+    "t_5b561d25821dc0": 229,
+    "t_7e602c46be3b06": 235,
+    "t_86985007166262": 229,
+    "t_9773422fa07b67": 235,
+    "t_a6c930bbede2cf": 229,
+    "t_b4cf459bd799a6": 229,
+    "t_b7d61eab17a284": 229,
+    "t_e3f484a889ac57": 233,
+    "t_e5b22d8ea23091": 229,
+    "t_f754367af1c978": 229
+  }
+}
